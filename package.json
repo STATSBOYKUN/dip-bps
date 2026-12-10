@@ -1,0 +1,19 @@
+{
+  "name": "dip-spkrt2027-bulk-exporter",
+  "version": "1.0.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Chrome Extension untuk bulk download Excel multi-level (Kota, Kecamatan, Desa, SLS, Daftar Ruta) dan monitoring cepat Dashboard SPKRT 2027 DIP BPS.",
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "exceljs": "^4.4.0",
+    "jszip": "^3.10.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.24.2"
+  }
+}
