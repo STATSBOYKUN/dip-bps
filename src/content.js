@@ -144,6 +144,7 @@ export class SpkrtExtensionApp {
 
     this.state = {
       isOpen: false,
+      isWide: false,
       activeTab: "export",
       loadingMeta: false,
       metaError: null,
@@ -239,6 +240,9 @@ export class SpkrtExtensionApp {
               <span class="dot"></span>
               <span id="sessionText">Sesi...</span>
             </button>
+            <button type="button" class="icon-btn" id="expandBtn" title="Perlebar panel">
+              ${ICONS.expand(14)}
+            </button>
             <button type="button" class="icon-btn" id="tourBtn" title="Panduan interaktif">
               ${ICONS.help(14)}
               <span>Tour</span>
@@ -274,6 +278,7 @@ export class SpkrtExtensionApp {
     this.els.drawer = this.shadow.getElementById("drawer");
     this.els.sessionPill = this.shadow.getElementById("sessionPill");
     this.els.sessionText = this.shadow.getElementById("sessionText");
+    this.els.expandBtn = this.shadow.getElementById("expandBtn");
     this.els.tourBtn = this.shadow.getElementById("tourBtn");
     this.els.closeBtn = this.shadow.getElementById("closeBtn");
     this.els.navTabs = this.shadow.getElementById("navTabs");
@@ -286,6 +291,7 @@ export class SpkrtExtensionApp {
     this.els.backdrop.addEventListener("click", () => this.toggleDrawer(false));
     this.els.closeBtn.addEventListener("click", () => this.toggleDrawer(false));
     this.els.sessionPill.addEventListener("click", () => this.refreshSession());
+    this.els.expandBtn.addEventListener("click", () => this.toggleDrawerWidth());
     this.els.tourBtn.addEventListener("click", () => this.startTour(0));
 
     this.els.navTabs.querySelectorAll(".nav-tab").forEach((btn) => {
@@ -297,6 +303,13 @@ export class SpkrtExtensionApp {
     this.state.activeTab = tabName;
     this.els.navTabs.querySelectorAll(".nav-tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
     this.renderActiveTab();
+  }
+
+  toggleDrawerWidth(forceWide = null) {
+    this.state.isWide = forceWide !== null ? Boolean(forceWide) : !this.state.isWide;
+    this.els.drawer.classList.toggle("wide", this.state.isWide);
+    this.els.expandBtn.innerHTML = this.state.isWide ? ICONS.shrink(14) : ICONS.expand(14);
+    this.els.expandBtn.title = this.state.isWide ? "Kecilkan panel" : "Perlebar panel";
   }
 
   bindPageHookMessages() {
@@ -652,34 +665,65 @@ export class SpkrtExtensionApp {
 
       if (f.type === "multi_select") {
         const selectedArr = Array.isArray(cur) ? cur.map(String) : [];
-        parts.push(`
-          <div>
-            <div class="row-between" style="margin-bottom:3px;">
-              <label class="field-label" style="margin:0;">${escapeHtml(f.name)} (${selectedArr.length}/${opts.length})</label>
-              <div class="row-gap">
-                <button type="button" class="btn btn-secondary btn-sm" data-multi-all="${escapeHtml(f.targetField)}">Semua</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-multi-none="${escapeHtml(f.targetField)}">Kosong</button>
+        const formatOptLabel = (o) => {
+          const valStr = String(o.value ?? "");
+          const lblStr = String(o.label ?? "");
+          if (!valStr || lblStr.toLowerCase().startsWith(valStr.toLowerCase())) return lblStr;
+          return `${valStr} · ${lblStr}`;
+        };
+        const isCompactQuarter = opts.length > 0 && opts.length <= 4 && /triwulan/i.test(f.targetField || f.name);
+
+        if (isCompactQuarter) {
+          parts.push(`
+            <div>
+              <label class="field-label">${escapeHtml(f.name)} (${selectedArr.length}/${opts.length})</label>
+              <div class="triwulan-grid">
+                ${opts
+                  .map((o) => {
+                    const isChecked = selectedArr.includes(String(o.value));
+                    return `
+                      <label class="triwulan-item ${isChecked ? "checked" : ""}">
+                        <input type="checkbox" data-filter-multi="${escapeHtml(f.targetField)}" value="${escapeHtml(o.value)}" ${
+                      isChecked ? "checked" : ""
+                    } />
+                        <span>${escapeHtml(formatOptLabel(o))}</span>
+                      </label>
+                    `;
+                  })
+                  .join("")}
               </div>
             </div>
-            <div class="multi-box">
-              ${
-                opts.length === 0
-                  ? `<div class="muted" style="padding:4px;">Kosong</div>`
-                  : opts
-                      .map(
-                        (o) => `
-                  <label class="multi-opt">
-                    <input type="checkbox" data-filter-multi="${escapeHtml(f.targetField)}" value="${escapeHtml(o.value)}" ${
-                          selectedArr.includes(String(o.value)) ? "checked" : ""
-                        } />
-                    <span>${escapeHtml(o.value)} · ${escapeHtml(o.label)}</span>
-                  </label>`
-                      )
-                      .join("")
-              }
+          `);
+        } else {
+          parts.push(`
+            <div>
+              <div class="row-between" style="margin-bottom:3px;">
+                <label class="field-label" style="margin:0;">${escapeHtml(f.name)} (${selectedArr.length}/${opts.length})</label>
+                <div class="row-gap">
+                  <button type="button" class="btn btn-secondary btn-sm" data-multi-all="${escapeHtml(f.targetField)}">Semua</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-multi-none="${escapeHtml(f.targetField)}">Kosong</button>
+                </div>
+              </div>
+              <div class="multi-box">
+                ${
+                  opts.length === 0
+                    ? `<div class="muted" style="padding:4px;">Kosong</div>`
+                    : opts
+                        .map(
+                          (o) => `
+                    <label class="multi-opt">
+                      <input type="checkbox" data-filter-multi="${escapeHtml(f.targetField)}" value="${escapeHtml(o.value)}" ${
+                            selectedArr.includes(String(o.value)) ? "checked" : ""
+                          } />
+                      <span>${escapeHtml(formatOptLabel(o))}</span>
+                    </label>`
+                        )
+                        .join("")
+                }
+              </div>
             </div>
-          </div>
-        `);
+          `);
+        }
       } else {
         parts.push(`
           <div>
@@ -862,14 +906,18 @@ export class SpkrtExtensionApp {
         ${
           hasDrilldownSelected
             ? `
-            <div class="chip-grid">
+            <div class="sub-label">Level Wilayah</div>
+            <div class="check-list">
               ${LEVEL_ORDER.map((lvl) => {
                 const supported = allSupportedSet.has(lvl);
                 const checked = this.state.selectedLevels.includes(lvl) && supported;
                 return `
-                  <label class="check-chip ${checked ? "checked" : ""} ${!supported ? "disabled" : ""}">
-                    <input type="checkbox" data-level="${lvl}" ${checked ? "checked" : ""} ${!supported ? "disabled" : ""} />
-                    <span>${escapeHtml(LEVEL_LABELS[lvl])}</span>
+                  <label class="check-row ${checked ? "checked" : ""} ${!supported ? "disabled" : ""}">
+                    <span class="check-row-left">
+                      <input type="checkbox" data-level="${lvl}" ${checked ? "checked" : ""} ${!supported ? "disabled" : ""} />
+                      <span>${escapeHtml(LEVEL_LABELS[lvl])}</span>
+                    </span>
+                    ${!supported ? `<span class="check-row-sub">Tidak tersedia</span>` : ""}
                   </label>
                 `;
               }).join("")}
@@ -877,22 +925,28 @@ export class SpkrtExtensionApp {
             : ""
         }
 
-        <div class="row-gap">
+        <div class="sub-label">Opsi Tambahan</div>
+        <div class="check-list">
           ${
             hasRowDetailCapable
               ? `
-              <label class="check-chip ${this.state.includeRowDetail ? "checked" : ""}">
-                <input type="checkbox" id="cbIncludeRowDetail" ${this.state.includeRowDetail ? "checked" : ""} />
-                <span>Sertakan Daftar Baris</span>
+              <label class="check-row ${this.state.includeRowDetail ? "checked" : ""}">
+                <span class="check-row-left">
+                  <input type="checkbox" id="cbIncludeRowDetail" ${this.state.includeRowDetail ? "checked" : ""} />
+                  <span>Sertakan Daftar Baris (Ruta)</span>
+                </span>
               </label>`
               : ""
           }
-          <label class="check-chip ${this.state.settings.skipEmpty ? "checked" : ""}">
-            <input type="checkbox" id="cbSkipEmpty" ${this.state.settings.skipEmpty ? "checked" : ""} />
-            <span>Lewati wilayah kosong</span>
+          <label class="check-row ${this.state.settings.skipEmpty ? "checked" : ""}">
+            <span class="check-row-left">
+              <input type="checkbox" id="cbSkipEmpty" ${this.state.settings.skipEmpty ? "checked" : ""} />
+              <span>Lewati wilayah kosong</span>
+            </span>
           </label>
         </div>
 
+        <div class="sub-label">Format File</div>
         <select id="outputModeSelect">
           <option value="single_xlsx" ${this.state.outputMode === "single_xlsx" ? "selected" : ""}>1 File Excel (.xlsx)</option>
           <option value="zip_by_table" ${this.state.outputMode === "zip_by_table" ? "selected" : ""}>ZIP — Pisah per Tabel (.zip)</option>
@@ -1100,7 +1154,9 @@ export class SpkrtExtensionApp {
             crawledPaginatedDs.add(table.rowDetailTable.dataSourceId);
             const syntheticTable = {
               ...table.rowDetailTable,
-              tableKey: `${table.tableKey}_ruta`,
+              isRowDetail: true,
+              parentTableKey: table.tableKey,
+              tableKey: `${table.tableKey}_Daftar_Ruta`,
               title: `${table.rowDetailTable.label} (${table.tableKey})`,
               layoutName: table.layoutName,
               layoutSlug: table.layoutSlug,
@@ -1435,7 +1491,10 @@ export class SpkrtExtensionApp {
       area.innerHTML = `
         <div class="card">
           <div class="row-between">
-            <span><strong>${filtered.length}</strong> / ${rawRows.length} baris (${escapeHtml(LEVEL_LABELS[lvl])})</span>
+            <div class="row-gap">
+              <span><strong>${filtered.length}</strong> / ${rawRows.length} baris</span>
+              <span class="tag tag-gold">${escapeHtml(LEVEL_LABELS[lvl])}</span>
+            </div>
             <button type="button" class="btn btn-primary btn-sm" id="btnExportExplorer" ${filtered.length === 0 ? "disabled" : ""}>
               ${ICONS.download(12)}<span>Export (.xlsx)</span>
             </button>
@@ -1444,7 +1503,6 @@ export class SpkrtExtensionApp {
             <table class="preview-table">
               <thead>
                 <tr>
-                  <th>Kode</th>
                   <th>Wilayah</th>
                   ${lvl === "sls" ? "<th>Desa</th><th>Kecamatan</th>" : lvl === "desa" ? "<th>Kecamatan</th>" : ""}
                   ${showOfficers ? "<th>PML</th><th>PCL</th>" : ""}
@@ -1458,8 +1516,12 @@ export class SpkrtExtensionApp {
                   .map(
                     (r) => `
                   <tr>
-                    <td>${escapeHtml(r.id_wilayah)}</td>
-                    <td>${escapeHtml(r.nama_wilayah)}</td>
+                    <td>
+                      <div class="cell-wilayah">
+                        <span class="cell-wilayah-name">${escapeHtml(r.nama_wilayah)}</span>
+                        <span class="cell-wilayah-code">${escapeHtml(r.id_wilayah)}</span>
+                      </div>
+                    </td>
                     ${
                       lvl === "sls"
                         ? `<td>${escapeHtml(r.nama_desa)}</td><td>${escapeHtml(r.nama_kec)}</td>`
@@ -1752,18 +1814,29 @@ export class SpkrtExtensionApp {
         <div class="card-header">
           <span class="card-title">Format Excel</span>
         </div>
-        <label class="check-chip ${st.includePercentages ? "checked" : ""}">
-          <input type="checkbox" id="setPct" ${st.includePercentages ? "checked" : ""} />
-          <span>Hitung kolom Persentase (%)</span>
-        </label>
-        <label class="check-chip ${st.includeTotals ? "checked" : ""}">
-          <input type="checkbox" id="setTotals" ${st.includeTotals ? "checked" : ""} />
-          <span>Baris TOTAL berformula</span>
-        </label>
-        <label class="check-chip ${st.includeInfoSheet ? "checked" : ""}">
-          <input type="checkbox" id="setInfo" ${st.includeInfoSheet ? "checked" : ""} />
-          <span>Sheet Info_Filter</span>
-        </label>
+        <div class="toggle-list">
+          <label class="toggle-row">
+            <span>Kolom persentase (%)</span>
+            <span class="toggle-switch">
+              <input type="checkbox" id="setPct" ${st.includePercentages ? "checked" : ""} />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
+          <label class="toggle-row">
+            <span>Baris total otomatis</span>
+            <span class="toggle-switch">
+              <input type="checkbox" id="setTotals" ${st.includeTotals ? "checked" : ""} />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
+          <label class="toggle-row">
+            <span>Sheet keterangan filter</span>
+            <span class="toggle-switch">
+              <input type="checkbox" id="setInfo" ${st.includeInfoSheet ? "checked" : ""} />
+              <span class="toggle-track"></span>
+            </span>
+          </label>
+        </div>
       </div>
     `;
 
@@ -1785,7 +1858,6 @@ export class SpkrtExtensionApp {
       this.shadow.getElementById(id)?.addEventListener("change", async (e) => {
         this.state.settings[key] = e.target.checked;
         await saveStorageState({ settings: this.state.settings });
-        this.renderActiveTab();
       });
     };
     bindBool("setPct", "includePercentages");

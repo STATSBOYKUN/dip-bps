@@ -222,8 +222,8 @@ function autoFitColumns(ws, allColumns, rows, headerRowCount) {
         if (strLen > maxLen) maxLen = strLen;
       }
     }
-    const minW = col.isCode ? 14 : 11;
-    const maxW = col.type === "string" && !col.isCode ? 40 : 28;
+    const minW = col.isCode ? 15 : col.type === "number" || col.type === "currency" || col.isPct ? 12 : 12;
+    const maxW = col.type === "string" && !col.isCode ? 42 : 30;
     ws.getColumn(idx + 1).width = Math.max(minW, Math.min(maxW, maxLen + 4));
   });
   if (headerRowCount === 2) {
@@ -317,13 +317,17 @@ export function appendInfoSheet(workbook, usedSheetNames, metaEntries) {
   });
 
   metaEntries.forEach(([k, v], idx) => {
+    const valStr = v === null || v === undefined ? "" : String(v);
     const row = ws.getRow(idx + 2);
+    const estLines = Math.max(1, Math.ceil(valStr.length / 72), valStr.split("\n").length);
+    row.height = Math.min(90, Math.max(20, estLines * 15 + 4));
+
     row.getCell(1).value = String(k);
     row.getCell(1).font = { ...BODY_FONT, bold: true };
     row.getCell(1).border = THIN_BORDER;
     row.getCell(1).alignment = { vertical: "top", horizontal: "left" };
 
-    row.getCell(2).value = v === null || v === undefined ? "" : String(v);
+    row.getCell(2).value = valStr;
     row.getCell(2).font = BODY_FONT;
     row.getCell(2).border = THIN_BORDER;
     row.getCell(2).alignment = { vertical: "top", horizontal: "left", wrapText: true };
@@ -392,7 +396,12 @@ function appendResultToWorkbook(
       rows = rows.map((r) => attachOfficersToRow(r, allocation, "kode_sls"));
       cols = [...cols, ...extraOfficerCols];
     }
-    const sheetBase = `${tablePrefix}${result.table.tableKey || "Daftar_Data"}`;
+    const rawKey = String(result.table.tableKey || "Daftar_Data");
+    const sheetBase = prefixSheet
+      ? result.table.isRowDetail
+        ? `${sanitizeFilename(result.table.parentTableKey || "Detail").slice(0, 12)}_Daftar_Ruta`
+        : rawKey
+      : rawKey;
     appendTableSheet(wb, usedNames, {
       sheetName: sheetBase,
       hierarchyCols: [],

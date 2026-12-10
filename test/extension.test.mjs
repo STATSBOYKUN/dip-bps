@@ -357,7 +357,7 @@ test("officer-allocation template generation, flexible parsing, and Progress_PCL
 
   const rutaRes = {
     type: "paginated",
-    table: ruta,
+    table: { ...ruta, isRowDetail: true, parentTableKey: "t_upd2" },
     rows: [
       { nama_kec: "KEC. SUKAMAJU", nama_desa: "DESA MAKMUR", kode_sls: "9901010001000101", nama_sls: "RT 001", nama_krt: "A", progres: "Selesai", hasil_identifikasi_rinci: "Eligible" },
       { nama_kec: "KEC. SUKAMAJU", nama_desa: "DESA MAKMUR", kode_sls: "9901010001000101", nama_sls: "RT 001", nama_krt: "B", progres: "Sedang Proses", hasil_identifikasi_rinci: null },
@@ -374,7 +374,7 @@ test("officer-allocation template generation, flexible parsing, and Progress_PCL
   await outWb.xlsx.load(singlePkg.bytes);
   const sheetNames = outWb.worksheets.map((s) => s.name);
   assert.ok(sheetNames.includes("t_upd2_SLS"));
-  assert.ok(sheetNames.includes("t_ruta_t_ruta"));
+  assert.ok(sheetNames.includes("t_upd2_Daftar_Ruta"));
   assert.ok(sheetNames.includes("Progress_PCL"));
   assert.ok(sheetNames.includes("Progress_PML"));
   assert.ok(sheetNames.includes("Info_Filter"));
