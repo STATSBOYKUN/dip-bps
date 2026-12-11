@@ -123,6 +123,16 @@ async function build() {
   });
 
   await esbuild.build({
+    entryPoints: [path.join(SRC, "background.js")],
+    bundle: true,
+    minify: true,
+    format: "iife",
+    platform: "browser",
+    target: ["chrome114"],
+    outfile: path.join(OUT, "background.js")
+  });
+
+  await esbuild.build({
     entryPoints: [path.join(SRC, "content.js")],
     bundle: true,
     minify: true,

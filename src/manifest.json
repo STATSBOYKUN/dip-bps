@@ -4,11 +4,17 @@
   "version": "1.0.0",
   "description": "Bulk download Excel multi-level (Kab/Kota, Kecamatan, Desa, SLS, Daftar Ruta), pencarian cepat, dan monitoring Dashboard SPKRT 2027 DIP BPS.",
   "permissions": [
-    "storage"
+    "storage",
+    "cookies",
+    "declarativeNetRequestWithHostAccess"
   ],
   "host_permissions": [
-    "https://dip.bps.go.id/*"
+    "https://dip.bps.go.id/*",
+    "https://fasih-sm.bps.go.id/*"
   ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",

@@ -1,4 +1,7 @@
+import { FasihApiClient } from "./lib/fasih-client.js";
+
 const TARGET_DASHBOARD_URL = "https://dip.bps.go.id/dashboard/skprt2027";
+const TARGET_FASIH_URL = "https://fasih-sm.bps.go.id/app/";
 
 async function checkSession() {
   const statusEl = document.getElementById("sessStatus");
@@ -33,12 +36,45 @@ async function checkSession() {
   }
 }
 
+async function checkFasihSession() {
+  const statusEl = document.getElementById("fasihStatus");
+  const userEl = document.getElementById("fasihUser");
+  const btnOpenFasih = document.getElementById("btnOpenFasih");
+
+  const fasihApi = new FasihApiClient();
+  try {
+    const res = await fasihApi.checkSession();
+    if (res?.active) {
+      statusEl.textContent = "Aktif";
+      statusEl.className = "val ok";
+      userEl.textContent = res.user?.fullname || res.user?.username || res.user?.email || "-";
+      btnOpenFasih.style.display = "none";
+    } else {
+      statusEl.textContent = "Belum Login";
+      statusEl.className = "val err";
+      userEl.textContent = "-";
+      btnOpenFasih.style.display = "block";
+    }
+  } catch {
+    statusEl.textContent = "Tidak Terhubung";
+    statusEl.className = "val err";
+    btnOpenFasih.style.display = "block";
+  }
+}
+
 async function initPopup() {
   checkSession();
+  checkFasihSession();
 
   const btnToggle = document.getElementById("btnToggle");
   const btnOpenDash = document.getElementById("btnOpenDash");
+  const btnOpenFasih = document.getElementById("btnOpenFasih");
   const hintText = document.getElementById("hintText");
+
+  btnOpenFasih?.addEventListener("click", async () => {
+    await chrome.tabs.create({ url: TARGET_FASIH_URL });
+    window.close();
+  });
 
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   const isDipDashboard = Boolean(tab?.url && tab.url.startsWith("https://dip.bps.go.id/dashboard/"));

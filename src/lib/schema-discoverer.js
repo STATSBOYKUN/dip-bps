@@ -10,11 +10,31 @@ export const LEVEL_LABELS = {
 
 export const LEVEL_SHEET_NAMES = {
   provinsi: "Provinsi",
-  kabupaten: "Kab_Kota",
+  kabupaten: "Kab-Kota",
   kecamatan: "Kecamatan",
   desa: "Desa",
   sls: "SLS"
 };
+
+/**
+ * Derive a clean, user-friendly table title without technical code prefixes.
+ */
+export function formatReadableTableTitle(tableOrTitle) {
+  const raw =
+    typeof tableOrTitle === "string"
+      ? tableOrTitle
+      : tableOrTitle?.title || tableOrTitle?.layoutName || "Data";
+  let cleaned = String(raw || "Data").trim();
+  const dotIdx = cleaned.indexOf("·");
+  if (dotIdx > 0) {
+    const prefix = cleaned.slice(0, dotIdx).trim();
+    const suffix = cleaned.slice(dotIdx + 1).trim();
+    if (suffix.length >= 4 && /[_]|upd-\d|^t_|^ds_/i.test(prefix)) {
+      cleaned = suffix;
+    }
+  }
+  return cleaned.replace(/_/g, " ").replace(/\s+/g, " ").trim() || "Data";
+}
 
 /**
  * Normalize a table definition (either from detail.sections or a direct table widget).

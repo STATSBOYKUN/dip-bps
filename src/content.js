@@ -1,10 +1,22 @@
 import drawerCss from "./styles/drawer.css";
 import { ICONS } from "./lib/icons.js";
 import { DipApiClient, QueueRunner } from "./lib/api-client.js";
+import { FasihApiClient } from "./lib/fasih-client.js";
+import {
+  FASIH_METRIC_COLUMNS,
+  FASIH_STATUS_LABELS,
+  attachFasihCountsToRow,
+  autoSelectSurveysAndPeriods,
+  crawlFasihTargets,
+  detectFasihMismatches,
+  extractDipDomainContext,
+  filterFasihRecords
+} from "./lib/fasih-crawler.js";
 import {
   LEVEL_ORDER,
   LEVEL_LABELS,
   SchemaDiscoverer,
+  formatReadableTableTitle,
   getSupportedLevels,
   resolveInitialFilterValues
 } from "./lib/schema-discoverer.js";
@@ -31,7 +43,11 @@ const DEFAULT_SETTINGS = {
   includePercentages: true,
   includeTotals: true,
   includeInfoSheet: true,
-  skipEmpty: true
+  skipEmpty: true,
+  fasihConcurrency: 2,
+  fasihDelayMs: 250,
+  fasihFilterTargetType: "ALL",
+  fasihResolveOfficers: true
 };
 
 const TOUR_STEPS = [
@@ -49,9 +65,15 @@ const TOUR_STEPS = [
   },
   {
     tab: "export",
+    selector: "#tourFasihCard",
+    title: "Koneksi FASIH-SM",
+    text: "Aktifkan untuk menarik status Open, Draft, Submit, dan Reject dari fasih-sm.bps.go.id serta menggabungkannya ke rekap wilayah & Daftar FASIH."
+  },
+  {
+    tab: "export",
     selector: "#tourAllocCard",
     title: "Alokasi Petugas",
-    text: "Unduh template, isi kolom PML dan PCL per ID SLS, lalu unggah agar sheet Progress_PCL dan Progress_PML terbentuk otomatis."
+    text: "Unduh template, isi kolom PML dan PCL per ID SLS, lalu unggah agar sheet Progres PCL dan Progres PML terbentuk otomatis."
   },
   {
     tab: "export",
@@ -63,13 +85,25 @@ const TOUR_STEPS = [
     tab: "monitor",
     selector: "#tourMonitorCard",
     title: "Cari & Monitor Petugas",
-    text: "Muat data untuk memfilter wilayah belum selesai, mencari kode atau nama KRT, serta menyaring progres per PML dan PCL."
+    text: "Muat data untuk memfilter wilayah belum selesai, status Reject/Draft/Open dari FASIH-SM, serta progres per PML dan PCL."
   },
   {
     tab: "presets",
     selector: "#tourPresetCard",
     title: "Preset 1-Klik",
-    text: "Simpan susunan tabel dan level yang rutin dipakai agar unduhan berikutnya cukup satu klik."
+    text: "Simpan susunan tabel, level, dan koneksi FASIH-SM yang rutin dipakai agar unduhan berikutnya cukup satu klik."
+  },
+  {
+    tab: "settings",
+    selector: "#tourSettingsNoticeCard",
+    title: "Catatan Penggunaan Wajar",
+    text: "Perhatikan imbauan penggunaan wajar agar penarikan data DIP dan FASIH-SM tetap lancar serta terhindar dari pembatasan akses sementara."
+  },
+  {
+    tab: "settings",
+    selector: "#tourSettingsSpeedCard",
+    title: "Kecepatan & Sumber Data",
+    text: "Atur Concurrency, Jeda Request, Max Retry, Page Size, Filter Target Assignment FASIH-SM, dan pelengkapan nama petugas otomatis di sini."
   }
 ];
 
@@ -137,9 +171,10 @@ async function saveStorageState(patch) {
 }
 
 export class SpkrtExtensionApp {
-  constructor({ apiClient = null, initialBundle = null, autoInit = true } = {}) {
+  constructor({ apiClient = null, fasihApiClient = null, initialBundle = null, autoInit = true } = {}) {
     this.projectType = getProjectTypeFromUrl();
     this.api = apiClient || new DipApiClient({ baseUrl: window.location.origin });
+    this.fasihApi = fasihApiClient || new FasihApiClient();
     this.discoverer = new SchemaDiscoverer(this.api, this.projectType);
 
     this.state = {
@@ -149,6 +184,15 @@ export class SpkrtExtensionApp {
       loadingMeta: false,
       metaError: null,
       session: null,
+      fasihSession: null,
+      fasihLoadingMeta: false,
+      fasihMetaError: null,
+      fasihSurveys: [],
+      fasihPeriodsBySurvey: {},
+      fasihSelectedTargets: [],
+      fasihUserCustomized: false,
+      includeFasih: false,
+      fasihCache: null,
       layouts: initialBundle ? [initialBundle.layout] : [],
       selectedSlug: initialBundle?.layout?.slug || null,
       observedSlug: initialBundle?.layout?.slug || null,
@@ -175,11 +219,15 @@ export class SpkrtExtensionApp {
       explorerTableId: initialBundle?.tables?.[0]?.id || null,
       explorerLevelFilter: "sls",
       explorerStatusFilter: "all",
+      explorerFasihStatusFilter: "all",
+      explorerFasihTargetFilter: "all",
+      explorerFasihSurveyFilter: "",
       explorerPmlFilter: "",
       explorerPclFilter: "",
       explorerSearch: "",
       explorerRowsByLevel: null,
       explorerPaginatedRows: null,
+      explorerFasihAttached: false,
       explorerLoading: false,
       explorerError: null,
       tourIndex: -1
@@ -207,7 +255,7 @@ export class SpkrtExtensionApp {
     this.bindChromeMessages();
     this.observeDetailModals();
 
-    await this.refreshSession();
+    await Promise.all([this.refreshSession(), this.refreshFasihSession()]);
   }
 
   mountShadowDom() {
@@ -236,9 +284,13 @@ export class SpkrtExtensionApp {
             <div class="header-sub" id="headerSub">Bulk Excel &amp; Monitoring</div>
           </div>
           <div class="header-actions">
-            <button type="button" class="session-pill" id="sessionPill" title="Periksa ulang sesi">
+            <button type="button" class="session-pill" id="sessionPill" title="Status sesi DIP — klik untuk periksa ulang">
               <span class="dot"></span>
-              <span id="sessionText">Sesi...</span>
+              <span id="sessionText">DIP</span>
+            </button>
+            <button type="button" class="session-pill err" id="fasihPill" title="Status sesi FASIH-SM — klik untuk cek atau login">
+              <span class="dot"></span>
+              <span id="fasihSessionText">FASIH</span>
             </button>
             <button type="button" class="icon-btn" id="expandBtn" title="Perlebar panel">
               ${ICONS.expand(14)}
@@ -278,6 +330,8 @@ export class SpkrtExtensionApp {
     this.els.drawer = this.shadow.getElementById("drawer");
     this.els.sessionPill = this.shadow.getElementById("sessionPill");
     this.els.sessionText = this.shadow.getElementById("sessionText");
+    this.els.fasihPill = this.shadow.getElementById("fasihPill");
+    this.els.fasihSessionText = this.shadow.getElementById("fasihSessionText");
     this.els.expandBtn = this.shadow.getElementById("expandBtn");
     this.els.tourBtn = this.shadow.getElementById("tourBtn");
     this.els.closeBtn = this.shadow.getElementById("closeBtn");
@@ -291,6 +345,14 @@ export class SpkrtExtensionApp {
     this.els.backdrop.addEventListener("click", () => this.toggleDrawer(false));
     this.els.closeBtn.addEventListener("click", () => this.toggleDrawer(false));
     this.els.sessionPill.addEventListener("click", () => this.refreshSession());
+    this.els.fasihPill.addEventListener("click", async () => {
+      const s = await this.refreshFasihSession();
+      if (!s?.active) {
+        await this.fasihApi.openLoginTab();
+      } else if (this.state.fasihSurveys.length === 0) {
+        await this.loadFasihSurveysAndAutoMatch(true);
+      }
+    });
     this.els.expandBtn.addEventListener("click", () => this.toggleDrawerWidth());
     this.els.tourBtn.addEventListener("click", () => this.startTour(0));
 
@@ -422,22 +484,213 @@ export class SpkrtExtensionApp {
       const s = await this.api.getSession();
       this.state.session = s;
       if (s?.active) {
-        const left = formatDurationLeft(s.expiresAt);
-        this.els.sessionText.textContent = left ? `Aktif · ${left}` : "Aktif";
+        this.els.sessionText.textContent = "DIP";
         const minsLeft = s.expiresAt ? (new Date(s.expiresAt).getTime() - Date.now()) / 60000 : 999;
         this.els.sessionPill.className = minsLeft < 20 ? "session-pill warn" : "session-pill";
+        this.els.sessionPill.title = minsLeft < 20 ? "Sesi DIP hampir habis — klik untuk periksa ulang" : "Sesi DIP aktif — klik untuk periksa ulang";
       } else {
-        this.els.sessionText.textContent = "Sesi Habis";
+        this.els.sessionText.textContent = "DIP";
         this.els.sessionPill.className = "session-pill err";
+        this.els.sessionPill.title = "Sesi DIP berakhir — silakan muat ulang halaman";
       }
     } catch {
       this.state.session = null;
-      this.els.sessionText.textContent = "Belum Login";
+      this.els.sessionText.textContent = "DIP";
       this.els.sessionPill.className = "session-pill err";
+      this.els.sessionPill.title = "Sesi DIP tidak terhubung";
     }
     if (this.state.isOpen && this.state.activeTab === "settings") {
       this.renderActiveTab();
     }
+  }
+
+  async refreshFasihSession() {
+    try {
+      const s = await this.fasihApi.checkSession();
+      this.state.fasihSession = s;
+      if (s?.active) {
+        this.els.fasihSessionText.textContent = "FASIH";
+        this.els.fasihPill.className = "session-pill";
+        this.els.fasihPill.title = "Sesi FASIH-SM aktif — klik untuk cek ulang";
+      } else {
+        this.els.fasihSessionText.textContent = "FASIH";
+        this.els.fasihPill.className = "session-pill err";
+        this.els.fasihPill.title = "Sesi FASIH-SM belum login — klik untuk login";
+      }
+      return s;
+    } catch (err) {
+      this.state.fasihSession = { active: false, error: err?.message || "Offline" };
+      this.els.fasihSessionText.textContent = "FASIH";
+      this.els.fasihPill.className = "session-pill err";
+      this.els.fasihPill.title = "Sesi FASIH-SM belum login — klik untuk login";
+      return this.state.fasihSession;
+    } finally {
+      if (this.state.isOpen && (this.state.activeTab === "export" || this.state.activeTab === "settings" || this.state.activeTab === "monitor")) {
+        this.renderActiveTab();
+      }
+    }
+  }
+
+  getDipContext() {
+    return extractDipDomainContext({
+      projectType: this.projectType,
+      layout: this.state.bundle?.layout,
+      filterValues: this.state.filterValues
+    });
+  }
+
+  getResolvedFasihTargets() {
+    const byId = new Map((this.state.fasihSurveys || []).map((s) => [s.id, s]));
+    return (this.state.fasihSelectedTargets || [])
+      .map((item) => {
+        const survey = byId.get(item.surveyId) || null;
+        const periods = this.state.fasihPeriodsBySurvey[item.surveyId] || [];
+        const period = periods.find((p) => p.id === item.periodId) || periods[0] || null;
+        return {
+          surveyId: item.surveyId,
+          survey,
+          periodId: period?.id || item.periodId || "",
+          period
+        };
+      })
+      .filter((t) => Boolean(t.survey));
+  }
+
+  getFasihMismatches() {
+    if (!this.state.includeFasih && this.state.explorerMode !== "fasih") return [];
+    return detectFasihMismatches({
+      selectedTargets: this.getResolvedFasihTargets(),
+      dipContext: this.getDipContext(),
+      userInfo: this.state.fasihSession?.user || null,
+      filterValues: this.state.filterValues
+    });
+  }
+
+  async ensureFasihPeriodsLoaded(surveyId, force = false) {
+    if (!surveyId) return [];
+    if (!force && Array.isArray(this.state.fasihPeriodsBySurvey[surveyId])) {
+      return this.state.fasihPeriodsBySurvey[surveyId];
+    }
+    const res = await this.fasihApi.getSurveyPeriodsMy(surveyId);
+    const periods = Array.isArray(res?.data) ? res.data : Array.isArray(res) ? res : [];
+    this.state.fasihPeriodsBySurvey[surveyId] = periods;
+    return periods;
+  }
+
+  async loadFasihSurveysAndAutoMatch(force = false) {
+    if (this.state.fasihLoadingMeta) return;
+    if (!this.state.fasihSession?.active) {
+      const s = await this.refreshFasihSession();
+      if (!s?.active) return;
+    }
+
+    this.state.fasihLoadingMeta = true;
+    this.state.fasihMetaError = null;
+    if (this.state.isOpen) this.renderActiveTab();
+
+    try {
+      if (force) {
+        this.state.fasihSurveys = [];
+        this.state.fasihPeriodsBySurvey = {};
+      }
+      if (this.state.fasihSurveys.length === 0 || force) {
+        const res = await this.fasihApi.getSurveysDatatable({ pageNumber: 0, pageSize: 50 });
+        const list = res?.data?.content || res?.content || [];
+        const dipCtx = this.getDipContext();
+        const scoreSurvey = (s) => {
+          const hay = `${s.name || ""} ${s.description || ""}`;
+          const fam = dipCtx.familyPatterns?.some((re) => re.test(hay)) ? 100 : 0;
+          const act = s.isActive !== false ? 10 : 0;
+          return fam + act;
+        };
+        this.state.fasihSurveys = [...list].sort((a, b) => scoreSurvey(b) - scoreSurvey(a));
+      }
+
+      const dipCtx = this.getDipContext();
+      const candidates = this.state.fasihSurveys.filter((s) => {
+        const hay = `${s.name || ""} ${s.description || ""}`;
+        return !dipCtx.familyPatterns?.length || dipCtx.familyPatterns.some((re) => re.test(hay));
+      });
+      const toFetchPeriods = (candidates.length > 0 ? candidates : this.state.fasihSurveys).slice(0, 6);
+      for (const s of toFetchPeriods) {
+        await this.ensureFasihPeriodsLoaded(s.id, force);
+      }
+
+      if (!this.state.fasihUserCustomized || this.state.fasihSelectedTargets.length === 0) {
+        const auto = autoSelectSurveysAndPeriods({
+          surveys: this.state.fasihSurveys,
+          periodsBySurveyId: this.state.fasihPeriodsBySurvey,
+          dipContext: dipCtx
+        });
+        this.state.fasihSelectedTargets = auto.map((a) => ({ surveyId: a.surveyId, periodId: a.periodId }));
+      }
+    } catch (err) {
+      this.state.fasihMetaError = err?.message || "Gagal memuat daftar survei FASIH-SM.";
+      if (err?.authRequired) {
+        await this.refreshFasihSession();
+      }
+    } finally {
+      this.state.fasihLoadingMeta = false;
+      if (this.state.isOpen) this.renderActiveTab();
+    }
+  }
+
+  buildFasihCacheKey(targets) {
+    const tKey = (targets || [])
+      .map((t) => `${t.surveyId}:${t.periodId}`)
+      .sort()
+      .join(",");
+    const prov = JSON.stringify(this.state.filterValues?.kode_prov || []);
+    const kab = JSON.stringify(this.state.filterValues?.kode_kab || []);
+    return `${tKey}|${prov}|${kab}|${this.state.settings.fasihFilterTargetType}|${this.state.settings.fasihResolveOfficers}`;
+  }
+
+  async ensureFasihData({ forceRefresh = false, onProgress = null, updateActiveRunner = false } = {}) {
+    if (!this.state.fasihSession?.active) {
+      const s = await this.refreshFasihSession();
+      if (!s?.active) {
+        throw new Error("Sesi FASIH-SM belum login. Klik tombol Login FASIH-SM terlebih dahulu.");
+      }
+    }
+    if (this.state.fasihSurveys.length === 0) {
+      await this.loadFasihSurveysAndAutoMatch(false);
+    }
+
+    const targets = this.getResolvedFasihTargets().filter((t) => t.survey && t.period?.id);
+    if (targets.length === 0) {
+      throw new Error("Pilih minimal satu survei & periode FASIH-SM terlebih dahulu.");
+    }
+
+    const key = this.buildFasihCacheKey(targets);
+    const mismatches = this.getFasihMismatches();
+    if (!forceRefresh && this.state.fasihCache?.key === key && this.state.fasihCache?.data) {
+      this.state.fasihCache.data.mismatches = mismatches;
+      return this.state.fasihCache.data;
+    }
+
+    const fasihRunner = new QueueRunner({
+      concurrency: this.state.settings.fasihConcurrency,
+      delayMs: this.state.settings.fasihDelayMs,
+      maxRetries: this.state.settings.maxRetries,
+      onLog: (lvl, msg) => this.addLog(lvl, msg)
+    });
+    if (updateActiveRunner) {
+      this.state.runner = fasihRunner;
+    }
+
+    const data = await crawlFasihTargets({
+      api: this.fasihApi,
+      runner: fasihRunner,
+      targets,
+      filterValues: this.state.filterValues,
+      filterTargetType: this.state.settings.fasihFilterTargetType,
+      resolveOfficers: this.state.settings.fasihResolveOfficers,
+      allocation: this.state.allocation,
+      onProgress
+    });
+    data.mismatches = mismatches;
+    this.state.fasihCache = { key, data };
+    return data;
   }
 
   detectLayoutFromDom(layouts) {
@@ -503,6 +756,15 @@ export class SpkrtExtensionApp {
       } else {
         this.state.explorerTableId = bundle.tables[0]?.id || null;
       }
+
+      if (this.state.fasihSurveys.length > 0 && !this.state.fasihUserCustomized) {
+        const auto = autoSelectSurveysAndPeriods({
+          surveys: this.state.fasihSurveys,
+          periodsBySurveyId: this.state.fasihPeriodsBySurvey,
+          dipContext: this.getDipContext()
+        });
+        this.state.fasihSelectedTargets = auto.map((a) => ({ surveyId: a.surveyId, periodId: a.periodId }));
+      }
     } catch (err) {
       this.state.metaError = err.message;
     } finally {
@@ -532,6 +794,17 @@ export class SpkrtExtensionApp {
       }
     }
     this.renderFiltersOnly();
+    if (this.state.includeFasih && !this.state.fasihUserCustomized && this.state.fasihSurveys.length > 0) {
+      const auto = autoSelectSurveysAndPeriods({
+        surveys: this.state.fasihSurveys,
+        periodsBySurveyId: this.state.fasihPeriodsBySurvey,
+        dipContext: this.getDipContext()
+      });
+      this.state.fasihSelectedTargets = auto.map((a) => ({ surveyId: a.surveyId, periodId: a.periodId }));
+    }
+    if (this.state.isOpen && this.state.activeTab === "export" && this.state.includeFasih) {
+      this.renderActiveTab();
+    }
   }
 
   syncFiltersFromPage() {
@@ -787,6 +1060,183 @@ export class SpkrtExtensionApp {
     this.bindFilterEvents(el);
   }
 
+  renderFasihCardHtml() {
+    const fs = this.state.fasihSession;
+    const isActive = Boolean(fs?.active);
+    const includeFasih = this.state.includeFasih;
+    const selectedMap = new Map((this.state.fasihSelectedTargets || []).map((t) => [t.surveyId, t.periodId]));
+    const dipCtx = this.getDipContext();
+    const mismatches = includeFasih && isActive ? this.getFasihMismatches() : [];
+    const cachedCount = this.state.fasihCache?.data?.records?.length || 0;
+
+    let bodyHtml = "";
+    if (!isActive) {
+      bodyHtml = `
+        <div class="alert alert-warn">
+          Sesi <strong>fasih-sm.bps.go.id</strong> belum aktif. Login terlebih dahulu di browser yang sama agar ekstensi bisa mengambil status Open, Draft, Submit, dan Reject.
+        </div>
+        <div class="row-gap">
+          <button type="button" class="btn btn-primary btn-sm" id="btnFasihLogin">Login FASIH-SM</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnFasihCheck">${ICONS.refresh(12)}<span>Cek Sesi</span></button>
+        </div>
+      `;
+    } else if (includeFasih) {
+      if (this.state.fasihLoadingMeta) {
+        bodyHtml = `<div class="muted">Memuat daftar survei FASIH-SM...</div>`;
+      } else if (this.state.fasihMetaError) {
+        bodyHtml = `
+          <div class="alert alert-err">${escapeHtml(this.state.fasihMetaError)}</div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnFasihReloadSurveys">${ICONS.refresh(12)}<span>Muat Ulang Survei</span></button>
+        `;
+      } else if (this.state.fasihSurveys.length === 0) {
+        bodyHtml = `
+          <div class="muted">Daftar survei FASIH-SM belum dimuat.</div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnFasihReloadSurveys">${ICONS.refresh(12)}<span>Muat Survei FASIH</span></button>
+        `;
+      } else {
+        const itemsHtml = this.state.fasihSurveys
+          .map((s) => {
+            const checked = selectedMap.has(s.id);
+            const hay = `${s.name || ""} ${s.description || ""}`;
+            const famMatch = dipCtx.familyPatterns?.some((re) => re.test(hay));
+            const isTrain =
+              String(s.surveyType || "").toLowerCase() === "pelatihan" ||
+              String(s.surveyType || "").toLowerCase() === "ujicoba" ||
+              /\[(pelatihan|ujicoba)\]/i.test(hay);
+            const periods = this.state.fasihPeriodsBySurvey[s.id] || [];
+            const chosenPeriod = selectedMap.get(s.id) || "";
+
+            return `
+              <div class="fasih-survey-item ${checked ? "selected" : ""}">
+                <label class="fasih-survey-head">
+                  <input type="checkbox" data-fasih-survey="${escapeHtml(s.id)}" ${checked ? "checked" : ""} />
+                  <div class="table-item-info">
+                    <div class="table-item-title">${escapeHtml(s.name)}</div>
+                    <div class="table-item-meta">
+                      ${famMatch ? `<span class="tag tag-green">Cocok ${escapeHtml(dipCtx.label)}</span>` : `<span class="tag tag-slate">Kosakata Lain</span>`}
+                      ${isTrain ? `<span class="tag tag-amber">${escapeHtml(s.surveyType || "Latihan")}</span>` : ""}
+                    </div>
+                  </div>
+                </label>
+                ${
+                  checked
+                    ? `<select data-fasih-period="${escapeHtml(s.id)}">
+                        ${
+                          periods.length === 0
+                            ? `<option value="">Memuat periode...</option>`
+                            : periods
+                                .map(
+                                  (p) =>
+                                    `<option value="${escapeHtml(p.id)}" ${p.id === chosenPeriod ? "selected" : ""}>${escapeHtml(
+                                      p.name
+                                    )}${p.isActive || p.status === "ACTIVE" ? " (Aktif)" : ""}</option>`
+                                )
+                                .join("")
+                        }
+                      </select>`
+                    : ""
+                }
+              </div>
+            `;
+          })
+          .join("");
+
+        bodyHtml = `
+          <div class="row-between">
+            <span class="muted">${selectedMap.size} survei dipilih (bisa lebih dari 1)</span>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnFasihReloadSurveys">${ICONS.refresh(12)}<span>Refresh</span></button>
+          </div>
+          <div class="fasih-survey-list">${itemsHtml}</div>
+          ${
+            mismatches.length > 0
+              ? `<div class="alert alert-warn">${mismatches.map((m) => `<div>• ${escapeHtml(m.message)}</div>`).join("")}</div>`
+              : ""
+          }
+          <div class="row-between">
+            <span class="muted">${cachedCount > 0 ? `Cache siap: ${cachedCount} baris` : "Belum ditarik di sesi ini"}</span>
+            <div class="row-gap">
+              ${
+                cachedCount > 0
+                  ? `<button type="button" class="btn btn-secondary btn-sm" id="btnFasihRefreshCache" ${this.state.isRunning ? "disabled" : ""}>Tarik Ulang</button>`
+                  : ""
+              }
+              <button type="button" class="btn btn-secondary btn-sm" id="btnExportFasihOnly" ${
+                this.state.isRunning || selectedMap.size === 0 ? "disabled" : ""
+              }>Tarik FASIH Saja</button>
+            </div>
+          </div>
+        `;
+      }
+    }
+
+    return `
+      <div class="card" id="tourFasihCard">
+        <div class="card-header">
+          <span class="card-title">Koneksi FASIH-SM</span>
+          <span class="tag ${isActive ? "tag-green" : "tag-red"}">${isActive ? "Terhubung" : "Belum Login"}</span>
+        </div>
+        <label class="check-row ${includeFasih ? "checked" : ""}" style="border:1px solid #e2e8f0;border-radius:8px;">
+          <span class="check-row-left">
+            <input type="checkbox" id="cbIncludeFasih" ${includeFasih ? "checked" : ""} />
+            <span>Sertakan Status Open / Draft / Submit / Reject</span>
+          </span>
+        </label>
+        ${bodyHtml}
+      </div>
+    `;
+  }
+
+  bindFasihCardEvents() {
+    this.shadow.getElementById("cbIncludeFasih")?.addEventListener("change", async (e) => {
+      this.state.includeFasih = e.target.checked;
+      if (this.state.includeFasih && this.state.fasihSurveys.length === 0) {
+        await this.loadFasihSurveysAndAutoMatch(false);
+      } else {
+        this.renderActiveTab();
+      }
+    });
+
+    this.shadow.getElementById("btnFasihLogin")?.addEventListener("click", () => this.fasihApi.openLoginTab());
+    this.shadow.getElementById("btnFasihCheck")?.addEventListener("click", () => this.refreshFasihSession());
+    this.shadow.getElementById("btnFasihReloadSurveys")?.addEventListener("click", () => this.loadFasihSurveysAndAutoMatch(true));
+
+    this.shadow.querySelectorAll("[data-fasih-survey]").forEach((cb) => {
+      cb.addEventListener("change", async () => {
+        const sid = cb.dataset.fasihSurvey;
+        this.state.fasihUserCustomized = true;
+        if (cb.checked) {
+          const periods = await this.ensureFasihPeriodsLoaded(sid, false);
+          const defaultPid = periods.find((p) => p.isActive || p.status === "ACTIVE")?.id || periods[0]?.id || "";
+          if (!this.state.fasihSelectedTargets.some((t) => t.surveyId === sid)) {
+            this.state.fasihSelectedTargets = [...this.state.fasihSelectedTargets, { surveyId: sid, periodId: defaultPid }];
+          }
+        } else {
+          this.state.fasihSelectedTargets = this.state.fasihSelectedTargets.filter((t) => t.surveyId !== sid);
+        }
+        this.renderActiveTab();
+      });
+    });
+
+    this.shadow.querySelectorAll("[data-fasih-period]").forEach((sel) => {
+      sel.addEventListener("change", () => {
+        const sid = sel.dataset.fasihPeriod;
+        this.state.fasihUserCustomized = true;
+        this.state.fasihSelectedTargets = this.state.fasihSelectedTargets.map((t) =>
+          t.surveyId === sid ? { ...t, periodId: sel.value } : t
+        );
+        this.renderActiveTab();
+      });
+    });
+
+    this.shadow.getElementById("btnFasihRefreshCache")?.addEventListener("click", () => {
+      this.runExportFlow({ fasihOnly: true, forceRefreshFasih: true });
+    });
+
+    this.shadow.getElementById("btnExportFasihOnly")?.addEventListener("click", () => {
+      this.runExportFlow({ fasihOnly: true });
+    });
+  }
+
   renderExportTab(body) {
     const bundle = this.state.bundle;
     const tables = bundle?.tables || [];
@@ -836,15 +1286,14 @@ export class SpkrtExtensionApp {
                       <label class="table-item ${checked ? "selected" : ""}">
                         <input type="checkbox" data-table-id="${escapeHtml(t.id)}" ${checked ? "checked" : ""} />
                         <div class="table-item-info">
-                          <div class="table-item-title">${escapeHtml(t.title)}</div>
+                          <div class="table-item-title">${escapeHtml(formatReadableTableTitle(t))}</div>
                           <div class="table-item-meta">
-                            <span class="tag tag-gold">DS ${escapeHtml(t.dataSourceId)}</span>
                             ${
                               t.kind === "drilldown"
                                 ? `<span class="tag tag-green">s.d. ${escapeHtml(maxLbl)}</span>`
                                 : `<span class="tag tag-blue">Daftar Baris</span>`
                             }
-                            ${t.rowDetailTable ? `<span class="tag">+ Daftar Ruta</span>` : ""}
+                            ${t.rowDetailTable ? `<span class="tag">+ Daftar Rumah Tangga</span>` : ""}
                           </div>
                         </div>
                       </label>
@@ -862,6 +1311,8 @@ export class SpkrtExtensionApp {
         </div>
         <div id="filterContainer" style="display:flex;flex-direction:column;gap:8px;">${this.renderFilterInputsHtml()}</div>
       </div>
+
+      ${this.renderFasihCardHtml()}
 
       <div class="card" id="tourAllocCard">
         <div class="card-header">
@@ -933,7 +1384,7 @@ export class SpkrtExtensionApp {
               <label class="check-row ${this.state.includeRowDetail ? "checked" : ""}">
                 <span class="check-row-left">
                   <input type="checkbox" id="cbIncludeRowDetail" ${this.state.includeRowDetail ? "checked" : ""} />
-                  <span>Sertakan Daftar Baris (Ruta)</span>
+                  <span>Sertakan Daftar Rumah Tangga</span>
                 </span>
               </label>`
               : ""
@@ -956,10 +1407,18 @@ export class SpkrtExtensionApp {
         </select>
 
         <button type="button" class="btn btn-primary btn-block" id="btnStartExport" ${
-          this.state.isRunning || selectedTables.length === 0 ? "disabled" : ""
+          this.state.isRunning || (selectedTables.length === 0 && !(this.state.includeFasih && this.state.fasihSelectedTargets.length > 0))
+            ? "disabled"
+            : ""
         }>
           ${ICONS.download(14)}
-          <span>${this.state.isRunning ? "Memproses..." : `Download Excel (${selectedTables.length} Tabel)`}</span>
+          <span>${
+            this.state.isRunning
+              ? "Memproses..."
+              : selectedTables.length === 0 && this.state.includeFasih
+              ? "Download Excel (FASIH Saja)"
+              : `Download Excel (${selectedTables.length} Tabel${this.state.includeFasih ? " + FASIH" : ""})`
+          }</span>
         </button>
       </div>
 
@@ -989,6 +1448,7 @@ export class SpkrtExtensionApp {
 
     const fc = this.shadow.getElementById("filterContainer");
     if (fc) this.bindFilterEvents(fc);
+    this.bindFasihCardEvents();
 
     this.shadow.getElementById("btnDownloadAllocTpl")?.addEventListener("click", async () => {
       const bytes = await buildAllocationTemplateBytes();
@@ -1096,10 +1556,14 @@ export class SpkrtExtensionApp {
   async runExportFlow(overrideConfig = null) {
     if (this.state.isRunning) return;
     const bundle = this.state.bundle;
-    if (!bundle) return;
+    if (!bundle && !overrideConfig?.fasihOnly) return;
 
-    const tablesToRun = overrideConfig?.tables || bundle.tables.filter((t) => this.state.selectedTableIds.has(t.id));
-    if (tablesToRun.length === 0) return;
+    const fasihOnly = Boolean(overrideConfig?.fasihOnly);
+    const useFasih = Boolean(fasihOnly || (overrideConfig?.includeFasih ?? this.state.includeFasih));
+    const tablesToRun = fasihOnly
+      ? []
+      : overrideConfig?.tables || bundle.tables.filter((t) => this.state.selectedTableIds.has(t.id));
+    if (tablesToRun.length === 0 && !useFasih) return;
 
     const chosenLevels = overrideConfig?.levels || this.state.selectedLevels;
     const includeRowDetail = overrideConfig?.includeRowDetail ?? this.state.includeRowDetail;
@@ -1122,6 +1586,7 @@ export class SpkrtExtensionApp {
     const results = [];
     const crawledPaginatedDs = new Set();
     let totalExportedRows = 0;
+    let fasihData = null;
 
     try {
       for (const table of tablesToRun) {
@@ -1133,7 +1598,7 @@ export class SpkrtExtensionApp {
             continue;
           }
 
-          this.addLog("info", `Menarik ${table.title}...`);
+          this.addLog("info", `Menarik ${formatReadableTableTitle(table)}...`);
           const res = await crawlDrilldownTable({
             api: this.api,
             runner,
@@ -1143,7 +1608,7 @@ export class SpkrtExtensionApp {
             selectedLevels: effectiveLevels,
             skipEmpty: this.state.settings.skipEmpty,
             onProgress: (st) => {
-              this.state.progress = { ...st, label: `${table.title} · ${st.currentLabel}` };
+              this.state.progress = { ...st, label: `${formatReadableTableTitle(table)} · ${st.currentLabel}` };
               this.updateProgressUi();
             }
           });
@@ -1157,13 +1622,14 @@ export class SpkrtExtensionApp {
               isRowDetail: true,
               parentTableKey: table.tableKey,
               tableKey: `${table.tableKey}_Daftar_Ruta`,
-              title: `${table.rowDetailTable.label} (${table.tableKey})`,
+              parentTitle: formatReadableTableTitle(table),
+              title: `${table.rowDetailTable.label} - ${formatReadableTableTitle(table)}`,
               layoutName: table.layoutName,
               layoutSlug: table.layoutSlug,
               filterFields: table.filterFields,
               requiredFilterIds: []
             };
-            this.addLog("info", `Menarik Daftar Baris (DS ${syntheticTable.dataSourceId})...`);
+            this.addLog("info", `Menarik Daftar Rumah Tangga (${formatReadableTableTitle(table)})...`);
             const pRes = await crawlPaginatedTable({
               api: this.api,
               runner,
@@ -1183,7 +1649,7 @@ export class SpkrtExtensionApp {
           if (crawledPaginatedDs.has(table.dataSourceId)) continue;
           crawledPaginatedDs.add(table.dataSourceId);
           this.ensureRequiredFiltersForPaginated(table);
-          this.addLog("info", `Menarik ${table.title}...`);
+          this.addLog("info", `Menarik ${formatReadableTableTitle(table)}...`);
           const pRes = await crawlPaginatedTable({
             api: this.api,
             runner,
@@ -1201,7 +1667,24 @@ export class SpkrtExtensionApp {
         }
       }
 
-      if (results.length === 0) {
+      if (useFasih) {
+        this.addLog("info", "Menarik status Open/Draft/Submit/Reject dari FASIH-SM...");
+        fasihData = await this.ensureFasihData({
+          forceRefresh: Boolean(overrideConfig?.forceRefreshFasih),
+          updateActiveRunner: true,
+          onProgress: (st) => {
+            this.state.progress = { ...st, label: `FASIH-SM · ${st.currentLabel}` };
+            this.updateProgressUi();
+          }
+        });
+        totalExportedRows += fasihData.records.length;
+        this.addLog("ok", `FASIH-SM: ${fasihData.records.length} dokumen siap digabung.`);
+        for (const w of fasihData.mismatches || []) {
+          this.addLog("warn", w.message);
+        }
+      }
+
+      if (results.length === 0 && !fasihData) {
         throw new Error("Tidak ada data yang ditarik.");
       }
 
@@ -1209,9 +1692,11 @@ export class SpkrtExtensionApp {
       this.updateProgressUi();
 
       const baseName =
-        results.length === 1
-          ? `SPKRT2027_${sanitizeFilename(results[0].table.tableKey)}`
-          : `SPKRT2027_${sanitizeFilename(bundle.layout.slug)}`;
+        results.length === 0
+          ? "SPKRT 2027 - Status FASIH-SM"
+          : results.length === 1
+          ? `SPKRT 2027 - ${sanitizeFilename(formatReadableTableTitle(results[0].table))}`
+          : `SPKRT 2027 - ${sanitizeFilename(bundle.layout.name || "Semua Tabel")}`;
 
       const pkg = await packageExportResults(results, {
         outputMode,
@@ -1220,6 +1705,7 @@ export class SpkrtExtensionApp {
         includeInfoSheet: this.state.settings.includeInfoSheet,
         filterSummary: this.buildFilterSummaryList(),
         allocation: this.state.allocation,
+        fasihData,
         baseFilename: baseName
       });
 
@@ -1230,7 +1716,7 @@ export class SpkrtExtensionApp {
         id: Date.now(),
         filename: pkg.filename,
         time: new Date().toLocaleString("id-ID"),
-        tables: results.map((r) => r.table.title),
+        tables: [...results.map((r) => formatReadableTableTitle(r.table)), ...(fasihData ? ["FASIH-SM"] : [])],
         rows: totalExportedRows
       };
       this.state.history = [historyEntry, ...this.state.history].slice(0, 15);
@@ -1260,8 +1746,19 @@ export class SpkrtExtensionApp {
     }
 
     const alloc = this.state.allocation;
-    const pmlOptions = alloc?.pmlList || [];
-    const pclOptions = alloc?.pclList || [];
+    const fasihRecords = this.state.fasihCache?.data?.records || [];
+    const pmlSet = new Set(alloc?.pmlList || []);
+    const pclSet = new Set(alloc?.pclList || []);
+    if (this.state.explorerMode === "fasih") {
+      for (const r of fasihRecords) {
+        if (r.pml && r.pml !== "-") pmlSet.add(r.pml);
+        if (r.pcl && r.pcl !== "-") pclSet.add(r.pcl);
+      }
+    }
+    const pmlOptions = [...pmlSet].sort((a, b) => a.localeCompare(b, "id"));
+    const pclOptions = [...pclSet].sort((a, b) => a.localeCompare(b, "id"));
+    const fasihSurveyOpts = this.state.fasihCache?.data?.targets || [];
+    const fasihMismatches = this.state.explorerMode === "fasih" || this.state.includeFasih ? this.getFasihMismatches() : [];
 
     body.innerHTML = `
       <div class="card" id="tourMonitorCard">
@@ -1270,16 +1767,102 @@ export class SpkrtExtensionApp {
           <div class="row-gap">
             <button type="button" class="btn btn-sm ${this.state.explorerMode === "wilayah" ? "btn-primary" : "btn-secondary"}" id="btnModeWilayah">Wilayah</button>
             <button type="button" class="btn btn-sm ${this.state.explorerMode === "paginated" ? "btn-primary" : "btn-secondary"}" id="btnModePag">Daftar Baris</button>
+            <button type="button" class="btn btn-sm ${this.state.explorerMode === "fasih" ? "btn-primary" : "btn-secondary"}" id="btnModeFasih">FASIH-SM</button>
           </div>
         </div>
 
         ${
-          activeTables.length === 0
+          this.state.explorerMode === "fasih"
+            ? !this.state.fasihSession?.active
+              ? `<div class="alert alert-warn">Sesi <strong>fasih-sm.bps.go.id</strong> belum login. Masuk terlebih dahulu untuk memantau status Open, Draft, Submit, dan Reject.</div>
+                 <div class="row-gap">
+                   <button type="button" class="btn btn-primary btn-sm" id="btnMonFasihLogin">Login FASIH-SM</button>
+                   <button type="button" class="btn btn-secondary btn-sm" id="btnMonFasihCheck">${ICONS.refresh(12)}<span>Cek Sesi</span></button>
+                 </div>`
+              : `
+                ${
+                  fasihMismatches.length > 0
+                    ? `<div class="alert alert-warn">${fasihMismatches.map((m) => `<div>• ${escapeHtml(m.message)}</div>`).join("")}</div>`
+                    : ""
+                }
+                <div class="grid-2">
+                  <div>
+                    <label class="field-label">Status FASIH</label>
+                    <select id="expFasihStatusSelect">
+                      <option value="all" ${this.state.explorerFasihStatusFilter === "all" ? "selected" : ""}>Semua Status</option>
+                      <option value="open" ${this.state.explorerFasihStatusFilter === "open" ? "selected" : ""}>Open</option>
+                      <option value="draft" ${this.state.explorerFasihStatusFilter === "draft" ? "selected" : ""}>Draft</option>
+                      <option value="submit" ${this.state.explorerFasihStatusFilter === "submit" ? "selected" : ""}>Submit</option>
+                      <option value="reject" ${this.state.explorerFasihStatusFilter === "reject" ? "selected" : ""}>Reject</option>
+                      <option value="completed" ${this.state.explorerFasihStatusFilter === "completed" ? "selected" : ""}>Selesai/Disetujui</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="field-label">Jenis Baris</label>
+                    <select id="expFasihTargetSelect">
+                      <option value="all" ${this.state.explorerFasihTargetFilter === "all" ? "selected" : ""}>Semua (Target + Tambahan)</option>
+                      <option value="target" ${this.state.explorerFasihTargetFilter === "target" ? "selected" : ""}>Target Prelist</option>
+                      <option value="tambahan" ${this.state.explorerFasihTargetFilter === "tambahan" ? "selected" : ""}>Rumah Tangga Baru / Tambahan</option>
+                    </select>
+                  </div>
+                </div>
+                ${
+                  fasihSurveyOpts.length > 1
+                    ? `<div>
+                        <label class="field-label">Survei FASIH</label>
+                        <select id="expFasihSurveySelect">
+                          <option value="">Semua Survei (${fasihSurveyOpts.length})</option>
+                          ${fasihSurveyOpts
+                            .map(
+                              (t) =>
+                                `<option value="${escapeHtml(t.surveyId)}" ${this.state.explorerFasihSurveyFilter === t.surveyId ? "selected" : ""}>${escapeHtml(
+                                  t.surveyName
+                                )} (${escapeHtml(t.periodName)})</option>`
+                            )
+                            .join("")}
+                        </select>
+                      </div>`
+                    : ""
+                }
+                ${
+                  pmlOptions.length > 0 || pclOptions.length > 0
+                    ? `<div class="grid-2">
+                        <div>
+                          <label class="field-label">Filter PML</label>
+                          <select id="expPmlSelect">
+                            <option value="">Semua PML (${pmlOptions.length})</option>
+                            ${pmlOptions
+                              .map((p) => `<option value="${escapeHtml(p)}" ${this.state.explorerPmlFilter === p ? "selected" : ""}>${escapeHtml(p)}</option>`)
+                              .join("")}
+                          </select>
+                        </div>
+                        <div>
+                          <label class="field-label">Filter PCL</label>
+                          <select id="expPclSelect">
+                            <option value="">Semua PCL (${pclOptions.length})</option>
+                            ${pclOptions
+                              .map((p) => `<option value="${escapeHtml(p)}" ${this.state.explorerPclFilter === p ? "selected" : ""}>${escapeHtml(p)}</option>`)
+                              .join("")}
+                          </select>
+                        </div>
+                      </div>`
+                    : ""
+                }
+                <div class="row-gap">
+                  <input type="text" id="expSearchInput" placeholder="Cari SLS, kode identitas, nama KRT/keluarga, petugas..." value="${escapeHtml(
+                    this.state.explorerSearch
+                  )}" style="flex:1;" />
+                  <button type="button" class="btn btn-primary" id="btnLoadFasihExplorer" ${this.state.explorerLoading ? "disabled" : ""}>
+                    ${ICONS.refresh(13)}
+                    <span>${this.state.fasihCache ? "Refresh" : "Muat"}</span>
+                  </button>
+                </div>`
+            : activeTables.length === 0
             ? `<div class="muted">Tidak ada tabel bertipe ini pada tab aktif.</div>`
             : `
           <select id="expTableSelect">
             ${activeTables
-              .map((t) => `<option value="${escapeHtml(t.id)}" ${t.id === selectedTable?.id ? "selected" : ""}>${escapeHtml(t.title)}</option>`)
+              .map((t) => `<option value="${escapeHtml(t.id)}" ${t.id === selectedTable?.id ? "selected" : ""}>${escapeHtml(formatReadableTableTitle(t))}</option>`)
               .join("")}
           </select>
 
@@ -1307,9 +1890,17 @@ export class SpkrtExtensionApp {
                   <option value="incomplete" ${this.state.explorerStatusFilter === "incomplete" ? "selected" : ""}>Belum 100%</option>
                   <option value="zero" ${this.state.explorerStatusFilter === "zero" ? "selected" : ""}>Masih 0%</option>
                   <option value="has_belum" ${this.state.explorerStatusFilter === "has_belum" ? "selected" : ""}>Ada Belum / Anomali</option>
+                  <option value="fasih_has_reject" ${this.state.explorerStatusFilter === "fasih_has_reject" ? "selected" : ""}>Ada Reject FASIH</option>
+                  <option value="fasih_has_pending" ${this.state.explorerStatusFilter === "fasih_has_pending" ? "selected" : ""}>Ada Open/Draft FASIH</option>
                 </select>
               </div>
-            </div>`
+            </div>
+            <label class="check-row ${this.state.includeFasih ? "checked" : ""}" style="border:1px solid #e2e8f0;border-radius:8px;">
+              <span class="check-row-left">
+                <input type="checkbox" id="cbMonitorFasih" ${this.state.includeFasih ? "checked" : ""} />
+                <span>Gabungkan Kolom Status FASIH-SM</span>
+              </span>
+            </label>`
               : ""
           }
 
@@ -1347,7 +1938,7 @@ export class SpkrtExtensionApp {
               this.state.explorerMode === "wilayah" ? "btnLoadExplorer" : "btnSearchPaginated"
             }" ${this.state.explorerLoading ? "disabled" : ""}>
               ${this.state.explorerMode === "wilayah" ? ICONS.refresh(13) : ICONS.search(13)}
-              <span>${this.state.explorerLoading ? "Memuat..." : this.state.explorerMode === "wilayah" ? "Muat" : "Cari"}</span>
+              <span>${this.state.explorerMode === "wilayah" ? "Muat" : "Cari"}</span>
             </button>
           </div>
         `
@@ -1369,18 +1960,62 @@ export class SpkrtExtensionApp {
       this.state.explorerError = null;
       this.renderActiveTab();
     });
+    this.shadow.getElementById("btnModeFasih")?.addEventListener("click", async () => {
+      this.state.explorerMode = "fasih";
+      this.state.explorerError = null;
+      if (this.state.fasihSurveys.length === 0) {
+        await this.loadFasihSurveysAndAutoMatch(false);
+      } else {
+        this.renderActiveTab();
+      }
+    });
+
+    this.shadow.getElementById("btnMonFasihLogin")?.addEventListener("click", () => this.fasihApi.openLoginTab());
+    this.shadow.getElementById("btnMonFasihCheck")?.addEventListener("click", () => this.refreshFasihSession());
+
+    this.shadow.getElementById("cbMonitorFasih")?.addEventListener("change", async (e) => {
+      this.state.includeFasih = e.target.checked;
+      if (this.state.includeFasih && this.state.fasihSession?.active && this.state.fasihSurveys.length === 0) {
+        await this.loadFasihSurveysAndAutoMatch(false);
+      } else {
+        this.renderActiveTab();
+      }
+    });
+
     this.shadow.getElementById("expTableSelect")?.addEventListener("change", (e) => {
       this.state.explorerTableId = e.target.value;
       this.state.explorerRowsByLevel = null;
       this.state.explorerPaginatedRows = null;
+      this.state.explorerFasihAttached = false;
       this.renderActiveTab();
     });
     this.shadow.getElementById("expLevelSelect")?.addEventListener("change", (e) => {
       this.state.explorerLevelFilter = e.target.value;
       this.renderExplorerResults(selectedTable);
     });
-    this.shadow.getElementById("expStatusSelect")?.addEventListener("change", (e) => {
+    this.shadow.getElementById("expStatusSelect")?.addEventListener("change", async (e) => {
       this.state.explorerStatusFilter = e.target.value;
+      if ((e.target.value === "fasih_has_reject" || e.target.value === "fasih_has_pending") && !this.state.includeFasih) {
+        this.state.includeFasih = true;
+        if (this.state.fasihSurveys.length === 0) {
+          await this.loadFasihSurveysAndAutoMatch(false);
+        } else {
+          this.renderActiveTab();
+        }
+        return;
+      }
+      this.renderExplorerResults(selectedTable);
+    });
+    this.shadow.getElementById("expFasihStatusSelect")?.addEventListener("change", (e) => {
+      this.state.explorerFasihStatusFilter = e.target.value;
+      this.renderExplorerResults(selectedTable);
+    });
+    this.shadow.getElementById("expFasihTargetSelect")?.addEventListener("change", (e) => {
+      this.state.explorerFasihTargetFilter = e.target.value;
+      this.renderExplorerResults(selectedTable);
+    });
+    this.shadow.getElementById("expFasihSurveySelect")?.addEventListener("change", (e) => {
+      this.state.explorerFasihSurveyFilter = e.target.value;
       this.renderExplorerResults(selectedTable);
     });
     this.shadow.getElementById("expPmlSelect")?.addEventListener("change", (e) => {
@@ -1398,6 +2033,9 @@ export class SpkrtExtensionApp {
 
     this.shadow.getElementById("btnLoadExplorer")?.addEventListener("click", () => this.loadExplorerWilayah(selectedTable));
     this.shadow.getElementById("btnSearchPaginated")?.addEventListener("click", () => this.loadExplorerPaginated(selectedTable));
+    this.shadow
+      .getElementById("btnLoadFasihExplorer")
+      ?.addEventListener("click", () => this.loadExplorerFasih(Boolean(this.state.fasihCache)));
 
     this.renderExplorerResults(selectedTable);
   }
@@ -1424,7 +2062,36 @@ export class SpkrtExtensionApp {
         selectedLevels: supported,
         skipEmpty: this.state.settings.skipEmpty
       });
+
+      let fasihAttached = false;
+      if (this.state.includeFasih) {
+        const fasihData = await this.ensureFasihData({ forceRefresh: false });
+        for (const lvl of supported) {
+          if (Array.isArray(res.rowsByLevel[lvl]) && fasihData?.byLevel?.[lvl]) {
+            res.rowsByLevel[lvl] = res.rowsByLevel[lvl].map((r) => attachFasihCountsToRow(r, fasihData.byLevel[lvl]));
+          }
+        }
+        fasihAttached = true;
+      }
+
       this.state.explorerRowsByLevel = res.rowsByLevel;
+      this.state.explorerFasihAttached = fasihAttached;
+    } catch (err) {
+      this.state.explorerError = err.message;
+    } finally {
+      this.state.explorerLoading = false;
+      this.renderActiveTab();
+    }
+  }
+
+  async loadExplorerFasih(forceRefresh = false) {
+    if (this.state.explorerLoading) return;
+    this.state.explorerLoading = true;
+    this.state.explorerError = null;
+    this.renderActiveTab();
+
+    try {
+      await this.ensureFasihData({ forceRefresh });
     } catch (err) {
       this.state.explorerError = err.message;
     } finally {
@@ -1464,9 +2131,147 @@ export class SpkrtExtensionApp {
     }
   }
 
+  renderExplorerFasihResults(area) {
+    const fasihData = this.state.fasihCache?.data || null;
+    if (!fasihData) {
+      area.innerHTML = `<div class="muted" style="padding:4px 2px;">Klik Muat untuk mengambil status Open, Draft, Submit, dan Reject dari FASIH-SM.</div>`;
+      return;
+    }
+
+    const statusTagClass = (bucket) => {
+      if (bucket === "reject") return "tag-red";
+      if (bucket === "draft") return "tag-amber";
+      if (bucket === "submit") return "tag-blue";
+      if (bucket === "completed") return "tag-green";
+      return "tag-slate";
+    };
+
+    const allRecords = fasihData.records || [];
+    const filtered = filterFasihRecords(allRecords, {
+      search: this.state.explorerSearch,
+      statusFilter: this.state.explorerFasihStatusFilter,
+      targetFilter: this.state.explorerFasihTargetFilter,
+      surveyFilter: this.state.explorerFasihSurveyFilter,
+      pmlFilter: this.state.explorerPmlFilter,
+      pclFilter: this.state.explorerPclFilter
+    });
+
+    const summary = { open: 0, draft: 0, submit: 0, reject: 0, completed: 0 };
+    for (const r of filtered) {
+      if (summary[r.status_bucket] !== undefined) summary[r.status_bucket] += 1;
+    }
+    const preview = filtered.slice(0, 150);
+
+    area.innerHTML = `
+      <div class="card">
+        <div class="row-between">
+          <span><strong>${filtered.length}</strong> / ${allRecords.length} dokumen</span>
+          <button type="button" class="btn btn-primary btn-sm" id="btnExportExplorerFasih" ${filtered.length === 0 ? "disabled" : ""}>
+            ${ICONS.download(12)}<span>Export (.xlsx)</span>
+          </button>
+        </div>
+        <div class="fasih-summary-strip">
+          <span class="fasih-stat-chip">Open: ${summary.open}</span>
+          <span class="fasih-stat-chip draft">Draft: ${summary.draft}</span>
+          <span class="fasih-stat-chip submit">Submit: ${summary.submit}</span>
+          <span class="fasih-stat-chip reject">Reject: ${summary.reject}</span>
+          <span class="fasih-stat-chip completed">Selesai: ${summary.completed}</span>
+        </div>
+        <div class="preview-table-wrap">
+          <table class="preview-table">
+            <thead>
+              <tr>
+                <th>Wilayah (SLS)</th>
+                <th>Survei</th>
+                <th>Kode Identitas</th>
+                <th>Responden</th>
+                <th>Jenis</th>
+                <th>Status FASIH</th>
+                <th>PML</th>
+                <th>PCL</th>
+                <th>Error / Catatan</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${preview
+                .map(
+                  (r) => `
+                <tr>
+                  <td>
+                    <div class="cell-wilayah">
+                      <span class="cell-wilayah-name">${escapeHtml(r.nama_sls || r.nama_desa || "-")}</span>
+                      <span class="cell-wilayah-code">${escapeHtml(r.kode_sls)}</span>
+                    </div>
+                  </td>
+                  <td>${escapeHtml(r.survey_name)}</td>
+                  <td>${escapeHtml(r.codeIdentity || "-")}</td>
+                  <td>${escapeHtml(r.data1 || r.data8 || "-")}</td>
+                  <td><span class="tag ${r.isTarget ? "tag-slate" : "tag-purple"}">${escapeHtml(r.is_target)}</span></td>
+                  <td><span class="tag ${statusTagClass(r.status_bucket)}">${escapeHtml(r.assignmentStatusAlias)}</span></td>
+                  <td>${escapeHtml(r.pml || "-")}</td>
+                  <td>${escapeHtml(r.pcl || "-")}</td>
+                  <td class="num">${r.sumError || 0} / ${r.sumRemark || 0}</td>
+                </tr>`
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+
+    this.shadow.getElementById("btnExportExplorerFasih")?.addEventListener("click", async () => {
+      const filteredFasih = {
+        ...fasihData,
+        records: filtered
+      };
+      const pkg = await packageExportResults([], {
+        outputMode: "single_xlsx",
+        includePercentages: this.state.settings.includePercentages,
+        includeTotals: this.state.settings.includeTotals,
+        includeInfoSheet: this.state.settings.includeInfoSheet,
+        allocation: this.state.allocation,
+        fasihData: filteredFasih,
+        filterSummary: this.buildFilterSummaryList(),
+        baseFilename: "SPKRT 2027 - Monitor FASIH-SM"
+      });
+      triggerFileDownload(pkg.bytes, pkg.mimeType, pkg.filename);
+    });
+  }
+
   renderExplorerResults(table) {
     const area = this.shadow.getElementById("explorerResultsArea");
-    if (!area || !table) return;
+    if (!area) return;
+
+    if (this.state.explorerLoading) {
+      const loadingTitle =
+        this.state.explorerMode === "fasih"
+          ? "Memuat status dokumen dari FASIH-SM..."
+          : this.state.explorerMode === "wilayah"
+          ? "Memuat data rekap wilayah..."
+          : "Mencari daftar baris...";
+      const loadingSub =
+        this.state.explorerMode === "fasih"
+          ? "Mengambil status Open, Draft, Submit, Reject, dan Selesai/Disetujui secara bertahap."
+          : "Mengambil data dari server dashboard. Mohon tunggu sebentar.";
+      area.innerHTML = `
+        <div class="card loading-card">
+          <div class="loading-title">${ICONS.refresh(14)}<span>${escapeHtml(loadingTitle)}</span></div>
+          <div class="progress-bar-bg">
+            <div class="progress-bar-fill indeterminate"></div>
+          </div>
+          <div class="muted">${escapeHtml(loadingSub)}</div>
+        </div>
+      `;
+      return;
+    }
+
+    if (this.state.explorerMode === "fasih") {
+      this.renderExplorerFasihResults(area);
+      return;
+    }
+
+    if (!table) return;
     const alloc = this.state.allocation;
 
     if (this.state.explorerMode === "wilayah") {
@@ -1479,6 +2284,7 @@ export class SpkrtExtensionApp {
       if (lvl === "sls" && alloc) {
         rawRows = rawRows.map((r) => attachOfficersToRow(r, alloc, "id_wilayah"));
       }
+      const hasFasihCols = Boolean(this.state.explorerFasihAttached && rawRows.some((r) => r.fasih_total !== undefined));
       const filtered = filterExplorerRows(rawRows, table, {
         search: this.state.explorerSearch,
         statusMode: this.state.explorerStatusFilter,
@@ -1487,6 +2293,7 @@ export class SpkrtExtensionApp {
       });
       const preview = filtered.slice(0, 150);
       const showOfficers = lvl === "sls" && Boolean(alloc);
+      const fasihPreviewCols = hasFasihCols ? FASIH_METRIC_COLUMNS : [];
 
       area.innerHTML = `
         <div class="card">
@@ -1509,6 +2316,7 @@ export class SpkrtExtensionApp {
                   ${table.columns
                     .map((c) => `<th class="num">${escapeHtml(c.label)}${c.pctBaseKey ? " (%)" : ""}</th>`)
                     .join("")}
+                  ${fasihPreviewCols.map((c) => `<th class="num">${escapeHtml(c.label)}</th>`).join("")}
                 </tr>
               </thead>
               <tbody>
@@ -1537,6 +2345,7 @@ export class SpkrtExtensionApp {
                         return `<td class="num">${val ?? "-"}${pct !== null && pct !== undefined ? ` <span class="muted">(${pct}%)</span>` : ""}</td>`;
                       })
                       .join("")}
+                    ${fasihPreviewCols.map((c) => `<td class="num">${r[c.key] ?? 0}</td>`).join("")}
                   </tr>`
                   )
                   .join("")}
@@ -1555,8 +2364,9 @@ export class SpkrtExtensionApp {
             includeTotals: this.state.settings.includeTotals,
             includeInfoSheet: this.state.settings.includeInfoSheet,
             allocation: alloc,
+            fasihData: hasFasihCols ? this.state.fasihCache?.data : null,
             filterSummary: this.buildFilterSummaryList(),
-            baseFilename: `SPKRT2027_Monitor_${table.tableKey}_${lvl}`
+            baseFilename: `SPKRT 2027 - Monitor ${sanitizeFilename(formatReadableTableTitle(table))} - ${LEVEL_LABELS[lvl]}`
           }
         );
         triggerFileDownload(pkg.bytes, pkg.mimeType, pkg.filename);
@@ -1617,7 +2427,7 @@ export class SpkrtExtensionApp {
           includeInfoSheet: this.state.settings.includeInfoSheet,
           allocation: alloc,
           filterSummary: this.buildFilterSummaryList(),
-          baseFilename: `SPKRT2027_Cari_${table.tableKey}`
+          baseFilename: `SPKRT 2027 - Cari ${sanitizeFilename(formatReadableTableTitle(table))}`
         });
         triggerFileDownload(pkg.bytes, pkg.mimeType, pkg.filename);
       });
@@ -1635,7 +2445,9 @@ export class SpkrtExtensionApp {
         </div>
         <div class="row-gap">
           <input type="text" id="presetNameInput" placeholder="Nama preset..." style="flex:1;" />
-          <button type="button" class="btn btn-primary" id="btnSavePreset" ${selectedTables.length === 0 ? "disabled" : ""}>
+          <button type="button" class="btn btn-primary" id="btnSavePreset" ${
+            selectedTables.length === 0 && !this.state.includeFasih ? "disabled" : ""
+          }>
             ${ICONS.bookmark(13)}<span>Simpan</span>
           </button>
         </div>
@@ -1656,7 +2468,7 @@ export class SpkrtExtensionApp {
                   <strong>${escapeHtml(p.name)}</strong>
                   <span class="tag tag-gold">${escapeHtml(p.layoutName || p.layoutSlug)}</span>
                 </div>
-                <div class="muted">${escapeHtml(p.tableTitles.join(" · "))}</div>
+                <div class="muted">${escapeHtml(p.tableTitles.join(" · "))}${p.includeFasih ? " + FASIH-SM" : ""}</div>
                 <div class="row-gap">
                   <button type="button" class="btn btn-primary btn-sm" data-run-preset="${escapeHtml(p.id)}">${ICONS.play(11)}<span>Jalankan</span></button>
                   <button type="button" class="btn btn-secondary btn-sm" data-load-preset="${escapeHtml(p.id)}">Muat</button>
@@ -1704,7 +2516,9 @@ export class SpkrtExtensionApp {
         tableTitles: selectedTables.map((t) => t.title),
         levels: [...this.state.selectedLevels],
         includeRowDetail: this.state.includeRowDetail,
-        outputMode: this.state.outputMode
+        outputMode: this.state.outputMode,
+        includeFasih: Boolean(this.state.includeFasih),
+        fasihTargets: (this.state.fasihSelectedTargets || []).map((t) => ({ ...t }))
       };
       this.state.presets = [preset, ...this.state.presets];
       await saveStorageState({ presets: this.state.presets });
@@ -1750,87 +2564,159 @@ export class SpkrtExtensionApp {
     this.state.selectedLevels = [...(preset.levels || ["kabupaten", "kecamatan", "desa", "sls"])];
     this.state.includeRowDetail = Boolean(preset.includeRowDetail);
     this.state.outputMode = preset.outputMode || "single_xlsx";
+    this.state.includeFasih = Boolean(preset.includeFasih);
+    if (Array.isArray(preset.fasihTargets) && preset.fasihTargets.length > 0) {
+      this.state.fasihSelectedTargets = preset.fasihTargets.map((t) => ({ ...t }));
+      this.state.fasihUserCustomized = true;
+    }
 
     this.switchTab("export");
 
-    if (runImmediately && matched.length > 0) {
+    if (runImmediately && (matched.length > 0 || this.state.includeFasih)) {
       await this.runExportFlow({
         tables: matched,
         levels: this.state.selectedLevels,
         includeRowDetail: this.state.includeRowDetail,
-        outputMode: this.state.outputMode
+        outputMode: this.state.outputMode,
+        includeFasih: this.state.includeFasih,
+        fasihOnly: matched.length === 0 && this.state.includeFasih
       });
     }
   }
 
   renderSettingsTab(body) {
     const s = this.state.session;
+    const fs = this.state.fasihSession;
     const st = this.state.settings;
 
     body.innerHTML = `
       <div class="card">
         <div class="card-header">
-          <span class="card-title">Sesi Login</span>
-          <button type="button" class="btn btn-secondary btn-sm" id="btnCheckSession">${ICONS.refresh(12)}<span>Cek</span></button>
+          <span class="card-title">Sesi Login DIP &amp; FASIH-SM</span>
+          <div class="row-gap">
+            <button type="button" class="btn btn-secondary btn-sm" id="btnCheckSession">${ICONS.refresh(12)}<span>Cek</span></button>
+          </div>
         </div>
         ${
           s?.active
             ? `
           <div class="alert alert-ok">
-            <div><strong>User ID:</strong> ${escapeHtml(s.userId)}</div>
+            <div><strong>DIP User ID:</strong> ${escapeHtml(s.userId)}</div>
             <div><strong>Berlaku s.d.:</strong> ${escapeHtml(new Date(s.expiresAt).toLocaleString("id-ID"))} (${escapeHtml(
                 formatDurationLeft(s.expiresAt)
               )})</div>
           </div>`
-            : `<div class="alert alert-err">Sesi tidak aktif.</div>`
+            : `<div class="alert alert-err">Sesi DIP BPS tidak aktif.</div>`
+        }
+        ${
+          fs?.active
+            ? `
+          <div class="alert alert-ok">
+            <div><strong>FASIH-SM:</strong> ${escapeHtml(fs.user?.fullname || fs.user?.username || "Aktif")}${
+                fs.user?.email ? ` (${escapeHtml(fs.user.email)})` : ""
+              }</div>
+            ${fs.user?.regionId?.length ? `<div><strong>Wilayah Akun:</strong> ${escapeHtml(fs.user.regionId.join(", "))}</div>` : ""}
+          </div>`
+            : `<div class="alert alert-warn">
+                <div><strong>FASIH-SM:</strong> Belum login (${escapeHtml(fs?.error || "tidak terhubung")})</div>
+                <div style="margin-top:6px;">
+                  <button type="button" class="btn btn-primary btn-sm" id="btnSetFasihLogin">Login FASIH-SM</button>
+                </div>
+               </div>`
         }
       </div>
 
-      <div class="card">
+      <div class="card" id="tourSettingsNoticeCard">
         <div class="card-header">
-          <span class="card-title">Antrean Request</span>
+          <span class="card-title">Catatan Penggunaan</span>
         </div>
+        <div class="alert alert-warn">
+          <div><strong>Gunakan secara wajar dan bijak:</strong></div>
+          <ul class="notice-list">
+            <li>Setiap penarikan tetap mengirimkan permintaan data ke server <strong>DIP BPS</strong> dan <strong>FASIH-SM</strong>.</li>
+            <li>Hindari menaikkan <em>Concurrency</em> terlalu tinggi atau mengekspor banyak tabel sekaligus pada jam sibuk.</li>
+            <li>Hindari penarikan berulang kali dalam waktu singkat agar terhindar dari pembatasan akses sementara dari server.</li>
+            <li>Manfaatkan cache sesi aktif di tab <strong>Monitor</strong> sebelum menekan <em>Tarik Ulang</em>.</li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="card" id="tourSettingsSpeedCard">
+        <div class="card-header">
+          <span class="card-title">Pengaturan Kecepatan &amp; Sumber Data</span>
+        </div>
+        <div class="sub-label">Antrean Request DIP BPS</div>
         <div class="grid-2">
           <div>
             <label class="field-label">Concurrency (1–6)</label>
             <input type="number" id="setConcurrency" min="1" max="6" value="${st.concurrency}" />
           </div>
           <div>
-            <label class="field-label">Jeda (ms)</label>
+            <label class="field-label">Jeda Request (ms)</label>
             <input type="number" id="setDelay" min="0" max="2000" step="50" value="${st.delayMs}" />
           </div>
           <div>
-            <label class="field-label">Max Retry</label>
+            <label class="field-label">Max Retry (0–6)</label>
             <input type="number" id="setRetries" min="0" max="6" value="${st.maxRetries}" />
           </div>
           <div>
-            <label class="field-label">Page Size Baris</label>
+            <label class="field-label">Page Size Baris (20–500)</label>
             <input type="number" id="setPageSize" min="20" max="500" step="20" value="${st.pageSize}" />
+          </div>
+        </div>
+
+        <div class="sub-divider">
+          <div class="sub-label" style="margin-bottom:6px;">Koneksi &amp; Filter FASIH-SM</div>
+          <div class="grid-2">
+            <div>
+              <label class="field-label">Concurrency FASIH (1–4)</label>
+              <input type="number" id="setFasihConcurrency" min="1" max="4" value="${st.fasihConcurrency}" />
+            </div>
+            <div>
+              <label class="field-label">Jeda Request FASIH (ms)</label>
+              <input type="number" id="setFasihDelay" min="100" max="3000" step="50" value="${st.fasihDelayMs}" />
+            </div>
+          </div>
+          <div style="margin-top:8px;">
+            <label class="field-label">Filter Target Assignment FASIH</label>
+            <select id="setFasihTargetType">
+              <option value="ALL" ${st.fasihFilterTargetType === "ALL" ? "selected" : ""}>ALL — Semua (termasuk rumah tangga baru / tambahan)</option>
+              <option value="TARGET_ONLY" ${st.fasihFilterTargetType === "TARGET_ONLY" ? "selected" : ""}>TARGET_ONLY — Prelist target utama saja</option>
+            </select>
+          </div>
+          <div class="toggle-list" style="margin-top:8px;">
+            <label class="toggle-row">
+              <span>Lengkapi nama petugas (PML/PCL) otomatis</span>
+              <span class="toggle-switch">
+                <input type="checkbox" id="setFasihResolveOfficers" ${st.fasihResolveOfficers ? "checked" : ""} />
+                <span class="toggle-track"></span>
+              </span>
+            </label>
           </div>
         </div>
       </div>
 
       <div class="card">
         <div class="card-header">
-          <span class="card-title">Format Excel</span>
+          <span class="card-title">Tampilan Hasil Excel</span>
         </div>
         <div class="toggle-list">
           <label class="toggle-row">
-            <span>Kolom persentase (%)</span>
+            <span>Sertakan kolom persentase (%)</span>
             <span class="toggle-switch">
               <input type="checkbox" id="setPct" ${st.includePercentages ? "checked" : ""} />
               <span class="toggle-track"></span>
             </span>
           </label>
           <label class="toggle-row">
-            <span>Baris total otomatis</span>
+            <span>Tambahkan baris jumlah total</span>
             <span class="toggle-switch">
               <input type="checkbox" id="setTotals" ${st.includeTotals ? "checked" : ""} />
               <span class="toggle-track"></span>
             </span>
           </label>
           <label class="toggle-row">
-            <span>Sheet keterangan filter</span>
+            <span>Sertakan sheet Info Filter</span>
             <span class="toggle-switch">
               <input type="checkbox" id="setInfo" ${st.includeInfoSheet ? "checked" : ""} />
               <span class="toggle-track"></span>
@@ -1840,7 +2726,10 @@ export class SpkrtExtensionApp {
       </div>
     `;
 
-    this.shadow.getElementById("btnCheckSession")?.addEventListener("click", () => this.refreshSession());
+    this.shadow.getElementById("btnCheckSession")?.addEventListener("click", async () => {
+      await Promise.all([this.refreshSession(), this.refreshFasihSession()]);
+    });
+    this.shadow.getElementById("btnSetFasihLogin")?.addEventListener("click", () => this.fasihApi.openLoginTab());
 
     const bindNum = (id, key, min, max) => {
       this.shadow.getElementById(id)?.addEventListener("change", async (e) => {
@@ -1853,6 +2742,13 @@ export class SpkrtExtensionApp {
     bindNum("setDelay", "delayMs", 0, 2000);
     bindNum("setRetries", "maxRetries", 0, 6);
     bindNum("setPageSize", "pageSize", 20, 500);
+    bindNum("setFasihConcurrency", "fasihConcurrency", 1, 4);
+    bindNum("setFasihDelay", "fasihDelayMs", 100, 3000);
+
+    this.shadow.getElementById("setFasihTargetType")?.addEventListener("change", async (e) => {
+      this.state.settings.fasihFilterTargetType = e.target.value === "TARGET_ONLY" ? "TARGET_ONLY" : "ALL";
+      await saveStorageState({ settings: this.state.settings });
+    });
 
     const bindBool = (id, key) => {
       this.shadow.getElementById(id)?.addEventListener("change", async (e) => {
@@ -1860,6 +2756,7 @@ export class SpkrtExtensionApp {
         await saveStorageState({ settings: this.state.settings });
       });
     };
+    bindBool("setFasihResolveOfficers", "fasihResolveOfficers");
     bindBool("setPct", "includePercentages");
     bindBool("setTotals", "includeTotals");
     bindBool("setInfo", "includeInfoSheet");
@@ -1884,7 +2781,7 @@ export class SpkrtExtensionApp {
         this.endTour();
         return;
       }
-      target.scrollIntoView({ block: "nearest" });
+      target.scrollIntoView({ block: "center" });
       requestAnimationFrame(() => this.positionTourOverlay(target, step, stepIdx));
     });
   }

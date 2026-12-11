@@ -1,4 +1,6 @@
 import ExcelJS from "exceljs";
+import { FASIH_METRIC_COLUMNS } from "./fasih-crawler.js";
+import { formatReadableTableTitle } from "./schema-discoverer.js";
 
 const HEADER_FILL = { type: "pattern", pattern: "solid", fgColor: { argb: "FFA67C00" } };
 const HEADER_FONT = { name: "Calibri", size: 11, bold: true, color: { argb: "FFFFFFFF" } };
@@ -357,14 +359,22 @@ function classifyIdentResult(row) {
 }
 
 /**
- * Build Progress_PCL and Progress_PML datasets from crawled results + allocation map.
- * Optionally restrict allocation entries to allowedSlsSet (used when splitting ZIP per Kab/Kec).
+ * Build Progress_PCL and Progress_PML datasets from crawled results + allocation map (+ optional FASIH data).
+ * Optionally restrict entries to allowedSlsSet (used when splitting ZIP per Kab/Kec).
  */
-export function buildOfficerProgressDatasets(results, allocation, { allowedSlsSet = null } = {}) {
-  if (!allocation?.bySls) return null;
+export function buildOfficerProgressDatasets(results, allocation, { allowedSlsSet = null, fasihData = null } = {}) {
+  const fasihRecordsAll = Array.isArray(fasihData?.records) ? fasihData.records : [];
+  const fasihRecords = allowedSlsSet
+    ? fasihRecordsAll.filter((r) => allowedSlsSet.has(String(r.kode_sls || "")))
+    : fasihRecordsAll;
+  const hasFasih = fasihRecords.length > 0;
 
-  const allocEntries = Object.values(allocation.bySls).filter((a) => !allowedSlsSet || allowedSlsSet.has(a.id_sls));
-  if (allocEntries.length === 0) return null;
+  if (!allocation?.bySls && !hasFasih) return null;
+
+  const allocEntries = allocation?.bySls
+    ? Object.values(allocation.bySls).filter((a) => !allowedSlsSet || allowedSlsSet.has(a.id_sls))
+    : [];
+  if (allocEntries.length === 0 && !hasFasih) return null;
 
   // Find SLS-level drilldown metrics and paginated row-level status metrics
   const drilldownTables = [];
@@ -389,23 +399,32 @@ export function buildOfficerProgressDatasets(results, allocation, { allowedSlsSe
   // Build PCL map keyed by `${pml}|||${pcl}`
   const pclMap = new Map();
   const getPclBucket = (entry) => {
-    const key = `${entry.pml}|||${entry.pcl}`;
+    const pmlName = entry.pml || "-";
+    const pclName = entry.pcl || "-";
+    const key = `${pmlName}|||${pclName}`;
     if (!pclMap.has(key)) {
       const base = {
-        pml: entry.pml,
-        pcl: entry.pcl,
+        pml: pmlName,
+        pcl: pclName,
         kontak_pcl: entry.kontak_pcl || "",
         kontak_pml: entry.kontak_pml || "",
         email_pcl: entry.email_pcl || "",
         sls_alokasi: 0,
         sls_terpantau: 0,
+        _slsAllocSet: new Set(),
         _slsSeen: new Set(),
         total_baris: 0,
         baris_selesai: 0,
         baris_proses: 0,
         baris_belum: 0,
         baris_eligible: 0,
-        baris_tidak_eligible: 0
+        baris_tidak_eligible: 0,
+        fasih_total: 0,
+        fasih_open: 0,
+        fasih_draft: 0,
+        fasih_submit: 0,
+        fasih_reject: 0,
+        fasih_completed: 0
       };
       for (const c of drillNumCols) base[c.key] = 0;
       pclMap.set(key, base);
@@ -416,11 +435,41 @@ export function buildOfficerProgressDatasets(results, allocation, { allowedSlsSe
   for (const entry of allocEntries) {
     const b = getPclBucket(entry);
     b.sls_alokasi += 1;
+    b._slsAllocSet.add(entry.id_sls);
   }
+
+  // Fallback officer lookup when allocation Excel is not uploaded but FASIH data is available
+  const syntheticBySls = new Map();
+  if (!allocation?.bySls && hasFasih) {
+    for (const rec of fasihRecords) {
+      const entry = {
+        id_sls: rec.kode_sls,
+        pml: rec.pml || "-",
+        pcl: rec.pcl || "-",
+        kontak_pcl: "",
+        kontak_pml: "",
+        email_pcl: rec.pcl_email || ""
+      };
+      if (rec.kode_sls && !syntheticBySls.has(rec.kode_sls)) {
+        syntheticBySls.set(rec.kode_sls, entry);
+      }
+      const b = getPclBucket(entry);
+      if (rec.kode_sls && !b._slsAllocSet.has(rec.kode_sls)) {
+        b._slsAllocSet.add(rec.kode_sls);
+        b.sls_alokasi += 1;
+      }
+    }
+  }
+
+  const lookupOfficer = (slsCode) => {
+    if (!slsCode) return null;
+    const code = String(slsCode).trim();
+    return allocation?.bySls ? getOfficerForSls(allocation, code) : syntheticBySls.get(code) || null;
+  };
 
   if (primaryDrill) {
     for (const row of primaryDrill.rowsByLevel.sls || []) {
-      const info = getOfficerForSls(allocation, row.id_wilayah);
+      const info = lookupOfficer(row.id_wilayah);
       if (!info) continue;
       if (allowedSlsSet && !allowedSlsSet.has(info.id_sls)) continue;
       const b = getPclBucket(info);
@@ -442,7 +491,7 @@ export function buildOfficerProgressDatasets(results, allocation, { allowedSlsSe
   for (const pRes of paginatedResults) {
     for (const row of pRes.rows || []) {
       const code = row.kode_sls || row.id_sls;
-      const info = getOfficerForSls(allocation, code);
+      const info = lookupOfficer(code);
       if (!info) continue;
       if (allowedSlsSet && !allowedSlsSet.has(info.id_sls)) continue;
       const b = getPclBucket(info);
@@ -463,10 +512,28 @@ export function buildOfficerProgressDatasets(results, allocation, { allowedSlsSe
     }
   }
 
+  for (const rec of fasihRecords) {
+    const info = allocation?.bySls
+      ? getOfficerForSls(allocation, rec.kode_sls)
+      : { pml: rec.pml || "-", pcl: rec.pcl || "-", email_pcl: rec.pcl_email || "" };
+    if (!info) continue;
+    const b = getPclBucket(info);
+    b.fasih_total += 1;
+    const bucketKey = `fasih_${rec.status_bucket || "other"}`;
+    if (b[bucketKey] !== undefined) {
+      b[bucketKey] += 1;
+    }
+    if (!primaryDrill && rec.kode_sls && !b._slsSeen.has(rec.kode_sls)) {
+      b._slsSeen.add(rec.kode_sls);
+      b.sls_terpantau += 1;
+    }
+  }
+
   // Finalize percentages and strip internal sets
   const pclRows = [...pclMap.values()].map((b) => {
     const out = { ...b };
     delete out._slsSeen;
+    delete out._slsAllocSet;
     out.sls_terpantau__pct = out.sls_alokasi > 0 ? Number(((out.sls_terpantau / out.sls_alokasi) * 100).toFixed(2)) : 0;
     for (const c of drillNumCols) {
       if (c.pctBaseKey) {
@@ -476,6 +543,11 @@ export function buildOfficerProgressDatasets(results, allocation, { allowedSlsSe
     }
     out.baris_selesai__pct = out.total_baris > 0 ? Number(((out.baris_selesai / out.total_baris) * 100).toFixed(2)) : 0;
     out.baris_eligible__pct = out.total_baris > 0 ? Number(((out.baris_eligible / out.total_baris) * 100).toFixed(2)) : 0;
+    if (hasFasih) {
+      for (const key of ["fasih_open", "fasih_draft", "fasih_submit", "fasih_reject", "fasih_completed"]) {
+        out[`${key}__pct`] = out.fasih_total > 0 ? Number(((out[key] / out.fasih_total) * 100).toFixed(2)) : 0;
+      }
+    }
     return out;
   });
 
@@ -497,7 +569,13 @@ export function buildOfficerProgressDatasets(results, allocation, { allowedSlsSe
         baris_proses: 0,
         baris_belum: 0,
         baris_eligible: 0,
-        baris_tidak_eligible: 0
+        baris_tidak_eligible: 0,
+        fasih_total: 0,
+        fasih_open: 0,
+        fasih_draft: 0,
+        fasih_submit: 0,
+        fasih_reject: 0,
+        fasih_completed: 0
       };
       for (const c of drillNumCols) base[c.key] = 0;
       pmlMap.set(r.pml, base);
@@ -512,6 +590,12 @@ export function buildOfficerProgressDatasets(results, allocation, { allowedSlsSe
     pb.baris_belum += r.baris_belum;
     pb.baris_eligible += r.baris_eligible;
     pb.baris_tidak_eligible += r.baris_tidak_eligible;
+    pb.fasih_total += r.fasih_total;
+    pb.fasih_open += r.fasih_open;
+    pb.fasih_draft += r.fasih_draft;
+    pb.fasih_submit += r.fasih_submit;
+    pb.fasih_reject += r.fasih_reject;
+    pb.fasih_completed += r.fasih_completed;
     for (const c of drillNumCols) pb[c.key] += Number(r[c.key] || 0);
   }
 
@@ -527,6 +611,11 @@ export function buildOfficerProgressDatasets(results, allocation, { allowedSlsSe
     }
     out.baris_selesai__pct = out.total_baris > 0 ? Number(((out.baris_selesai / out.total_baris) * 100).toFixed(2)) : 0;
     out.baris_eligible__pct = out.total_baris > 0 ? Number(((out.baris_eligible / out.total_baris) * 100).toFixed(2)) : 0;
+    if (hasFasih) {
+      for (const key of ["fasih_open", "fasih_draft", "fasih_submit", "fasih_reject", "fasih_completed"]) {
+        out[`${key}__pct`] = out.fasih_total > 0 ? Number(((out[key] / out.fasih_total) * 100).toFixed(2)) : 0;
+      }
+    }
     return out;
   });
   pmlRows.sort((a, b) => a.pml.localeCompare(b.pml, "id"));
@@ -548,30 +637,35 @@ export function buildOfficerProgressDatasets(results, allocation, { allowedSlsSe
       }
     );
     for (const c of drillNumCols) {
-      cols.push({ ...c, group: c.group || primaryDrill.table.tableKey });
+      cols.push({ ...c, group: c.group || formatReadableTableTitle(primaryDrill.table) });
+    }
+    if (hasFasih) {
+      for (const fc of FASIH_METRIC_COLUMNS) {
+        cols.push({ ...fc });
+      }
     }
     if (hasPaginatedStatus) {
       cols.push(
-        { key: "total_baris", label: "Total Baris/RT", type: "number", group: "Progres Baris/Dokumen" },
+        { key: "total_baris", label: "Total Baris", type: "number", group: "Progres Dokumen" },
         {
           key: "baris_selesai",
           label: "Selesai",
           type: "number",
-          group: "Progres Baris/Dokumen",
+          group: "Progres Dokumen",
           pctBaseKey: "total_baris"
         },
         {
           key: "baris_proses",
           label: "Sedang Proses",
           type: "number",
-          group: "Progres Baris/Dokumen",
+          group: "Progres Dokumen",
           pctBaseKey: "total_baris"
         },
         {
           key: "baris_belum",
           label: "Belum",
           type: "number",
-          group: "Progres Baris/Dokumen",
+          group: "Progres Dokumen",
           pctBaseKey: "total_baris"
         }
       );
@@ -600,12 +694,13 @@ export function buildOfficerProgressDatasets(results, allocation, { allowedSlsSe
   const pclMetricCols = buildMetricCols({ includeJmlPcl: false });
   const pmlMetricCols = buildMetricCols({ includeJmlPcl: true });
 
+  const hasKontak = Boolean(allocation?.hasKontak);
   const pclIdentityCols = [{ key: "pcl", label: "PCL", type: "string" }];
-  if (allocation.hasKontak) pclIdentityCols.push({ key: "kontak_pcl", label: "Kontak PCL", type: "string", isCode: true });
+  if (hasKontak) pclIdentityCols.push({ key: "kontak_pcl", label: "Kontak PCL", type: "string", isCode: true });
   pclIdentityCols.push({ key: "pml", label: "PML", type: "string" });
 
   const pmlIdentityCols = [{ key: "pml", label: "PML", type: "string" }];
-  if (allocation.hasKontak) pmlIdentityCols.push({ key: "kontak_pml", label: "Kontak PML", type: "string", isCode: true });
+  if (hasKontak) pmlIdentityCols.push({ key: "kontak_pml", label: "Kontak PML", type: "string", isCode: true });
 
   return {
     pclIdentityCols,

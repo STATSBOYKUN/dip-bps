@@ -4,6 +4,15 @@ import ExcelJS from "exceljs";
 import JSZip from "jszip";
 
 import { DipApiClient, QueueRunner } from "../src/lib/api-client.js";
+import { FasihApiClient } from "../src/lib/fasih-client.js";
+import {
+  autoSelectSurveysAndPeriods,
+  classifyFasihStatus,
+  crawlFasihTargets,
+  detectFasihMismatches,
+  extractDipDomainContext,
+  filterFasihRecords
+} from "../src/lib/fasih-crawler.js";
 import {
   SchemaDiscoverer,
   resolveInitialFilterValues,
@@ -373,38 +382,67 @@ test("officer-allocation template generation, flexible parsing, and Progress_PCL
   const outWb = new ExcelJS.Workbook();
   await outWb.xlsx.load(singlePkg.bytes);
   const sheetNames = outWb.worksheets.map((s) => s.name);
-  assert.ok(sheetNames.includes("t_upd2_SLS"));
-  assert.ok(sheetNames.includes("t_upd2_Daftar_Ruta"));
-  assert.ok(sheetNames.includes("Progress_PCL"));
-  assert.ok(sheetNames.includes("Progress_PML"));
-  assert.ok(sheetNames.includes("Info_Filter"));
+  assert.ok(sheetNames.includes("Kab-Kota"));
+  assert.ok(sheetNames.includes("SLS"));
+  assert.ok(sheetNames.includes("Daftar Ruta"));
+  assert.ok(sheetNames.includes("Progres PCL"));
+  assert.ok(sheetNames.includes("Progres PML"));
+  assert.ok(sheetNames.includes("Info Filter"));
+  assert.ok(sheetNames.every((n) => !/t_upd|_/i.test(n)));
 
-  const slsWs = outWb.getWorksheet("t_upd2_SLS");
+  const slsWs = outWb.getWorksheet("SLS");
   assert.equal(slsWs.getRow(3).getCell(9).value, "9901010001000101");
   assert.equal(slsWs.getRow(3).getCell(9).numFmt, "@");
   assert.equal(slsWs.getRow(3).getCell(11).value, "PML Alpha");
   assert.equal(slsWs.getRow(3).getCell(12).value, "PCL Satu");
 
-  const pclWs = outWb.getWorksheet("Progress_PCL");
+  const pclWs = outWb.getWorksheet("Progres PCL");
   assert.equal(pclWs.getRow(3).getCell(1).value, "PCL Dua");
   assert.equal(pclWs.getRow(4).getCell(1).value, "PCL Satu");
-  // TOTAL row on Progress_PCL (2 header rows + 3 PCL rows -> row 6)
+  // TOTAL row on Progres PCL (2 header rows + 3 PCL rows -> row 6)
   assert.equal(pclWs.getRow(6).getCell(3).value, "TOTAL");
   assert.match(pclWs.getRow(6).getCell(4).value.formula, /^SUM\(D3:D5\)$/);
 
-  // 4. ZIP per Kecamatan filters Progress_PCL & Progress_PML per Kecamatan
+  // 4. ZIP per Kecamatan filters Progres PCL & Progres PML per Kecamatan
   const zipKec = await packageExportResults([{ type: "drilldown", ...drillRes }, rutaRes], {
     outputMode: "zip_by_kec",
     allocation
   });
   const z = await JSZip.loadAsync(zipKec.bytes);
-  assert.deepEqual(Object.keys(z.files).sort(), ["9901010_KEC._SUKAMAJU.xlsx", "9901020_KEC._HARAPAN.xlsx"]);
+  assert.deepEqual(Object.keys(z.files).sort(), ["9901010 - KEC. SUKAMAJU.xlsx", "9901020 - KEC. HARAPAN.xlsx"]);
 
   const kec1Wb = new ExcelJS.Workbook();
-  await kec1Wb.xlsx.load(await z.files["9901010_KEC._SUKAMAJU.xlsx"].async("uint8array"));
-  const kec1Pcl = kec1Wb.getWorksheet("Progress_PCL");
+  await kec1Wb.xlsx.load(await z.files["9901010 - KEC. SUKAMAJU.xlsx"].async("uint8array"));
+  const kec1Pcl = kec1Wb.getWorksheet("Progres PCL");
   // Only 2 PCLs belong to 9901010 (rows 3 and 4, TOTAL at row 5)
   assert.equal(kec1Pcl.getRow(5).getCell(3).value, "TOTAL");
+
+  // 5. Multi-table drilldown export produces readable <=31 char sheets without t_upd prefixes
+  const upd1 = bundle.tables.find((t) => t.tableKey === "t_upd1");
+  const drillUpd1 = await crawlDrilldownTable({
+    api,
+    runner,
+    table: upd1,
+    filterDefs: bundle.filterDefs,
+    filterValues,
+    selectedLevels: ["kabupaten", "kecamatan", "desa"],
+    skipEmpty: true
+  });
+  const multiPkg = await packageExportResults(
+    [
+      { type: "drilldown", ...drillUpd1 },
+      { type: "drilldown", ...drillRes }
+    ],
+    { outputMode: "single_xlsx" }
+  );
+  const multiWb = new ExcelJS.Workbook();
+  await multiWb.xlsx.load(multiPkg.bytes);
+  const multiSheets = multiWb.worksheets.map((s) => s.name);
+  assert.ok(multiSheets.includes("Progres Pemutakhiran - Kab-Kota"));
+  assert.ok(multiSheets.includes("Progres Pemutakhiran SLS - Desa"));
+  assert.ok(multiSheets.includes("Hasil Identifikasi - Kab-Kota"));
+  assert.ok(multiSheets.includes("Hasil Identifikasi RT - SLS"));
+  assert.ok(multiSheets.every((n) => n.length <= 31 && !/t_upd/i.test(n)));
 });
 
 test("filterExplorerRows filters by status, search, and officer names", () => {
@@ -426,4 +464,317 @@ test("filterExplorerRows filters by status, search, and officer names", () => {
   assert.equal(filterExplorerRows(rows, table, { pmlFilter: "PML Alpha" }).length, 2);
   assert.equal(filterExplorerRows(rows, table, { pclFilter: "PCL Tiga" }).length, 1);
   assert.equal(filterExplorerRows(rows, table, { search: "pcl dua" }).length, 1);
+});
+
+test("FASIH auto-match supports multi-survey and detectFasihMismatches catches vocabulary/stage/quarter/region mismatches", () => {
+  const surveys = [
+    { id: "s-pes", name: "PES SE2026", description: "Post Enumeration Survey", isActive: true, surveyType: "pencacahan" },
+    { id: "s-train", name: "[PELATIHAN] VPKRT27-BL", description: "Latihan", isActive: true, surveyType: "pelatihan" },
+    { id: "s-bl", name: "VPKRT27-BL", description: "Pendataan SPKRT 2027 BL", isActive: true, surveyType: "pencacahan" },
+    { id: "s-hr", name: "VPKRT27-HR", description: "Pendataan SPKRT 2027 HR", isActive: true, surveyType: "pencacahan" },
+    { id: "s-p", name: "VPKRT27-P", description: "Pemutakhiran SPKRT 2027", isActive: true, surveyType: "pencacahan" }
+  ];
+  const periodsBySurveyId = {
+    "s-bl": [{ id: "p-bl-1", name: "Triwulan I", isActive: true }],
+    "s-hr": [{ id: "p-hr-1", name: "Triwulan I", isActive: true }],
+    "s-p": [
+      { id: "p-p-1", name: "Triwulan I", isActive: true },
+      { id: "p-p-2", name: "Triwulan II", isActive: false }
+    ],
+    "s-pes": [{ id: "p-pes-1", name: "Pendataan", isActive: true }],
+    "s-train": [{ id: "p-tr-1", name: "Triwulan I", isActive: true }]
+  };
+
+  const pendataanCtx = extractDipDomainContext({
+    projectType: "skprt2027",
+    layout: { slug: "spkrt27-pendataan", name: "Tahap 2 · Pendataan" },
+    filterValues: { tahun: 2027, triwulan: ["1"] }
+  });
+  const autoPendataan = autoSelectSurveysAndPeriods({ surveys, periodsBySurveyId, dipContext: pendataanCtx });
+  assert.deepEqual(
+    autoPendataan.map((a) => a.surveyId),
+    ["s-bl", "s-hr"]
+  );
+
+  const updCtx = extractDipDomainContext({
+    projectType: "skprt2027",
+    layout: { slug: "spkrt27-pemutakhiran", name: "Tahap 1 · Pemutakhiran" },
+    filterValues: { tahun: 2027, triwulan: ["1"], kode_kab: ["9901"] }
+  });
+  const mismatches = detectFasihMismatches({
+    selectedTargets: [
+      { survey: surveys[0], period: periodsBySurveyId["s-pes"][0] },
+      { survey: surveys[1], period: periodsBySurveyId["s-train"][0] },
+      { survey: surveys[2], period: { id: "p-bad-q", name: "Triwulan II" } }
+    ],
+    dipContext: updCtx,
+    userInfo: { regionId: ["3201"] },
+    filterValues: { kode_kab: ["9901"] }
+  });
+  const codes = mismatches.map((m) => m.code);
+  assert.ok(codes.includes("SURVEY_VOCABULARY_MISMATCH"));
+  assert.ok(codes.includes("SURVEY_TRAINING_TYPE"));
+  assert.ok(codes.includes("STAGE_MISMATCH"));
+  assert.ok(codes.includes("YEAR_MISMATCH"));
+  assert.ok(codes.includes("PERIOD_QUARTER_MISMATCH"));
+  assert.ok(codes.includes("REGION_SCOPE_MISMATCH"));
+});
+
+test("FasihApiClient & crawlFasihTargets handle >=950 sharding, ALL target/tambahan rows, officer resolution, and Excel/ZIP merge", async () => {
+  const seenRequests = [];
+
+  function makeFasihRecord({ id, kodeSls, noKeluarga, nama, status, isTarget = true, pclUid = "u-pcl-1", pmlUid = "u-pml-1", pclName = "PCL Satu" }) {
+    const prov = kodeSls.slice(0, 2);
+    const kab = kodeSls.slice(0, 4);
+    const kec = kodeSls.slice(0, 7);
+    const desa = kodeSls.slice(0, 10);
+    return {
+      id,
+      codeIdentity: `${kodeSls} - ${noKeluarga}`,
+      assignmentStatusAlias: status,
+      isTarget,
+      sourceFrom: isTarget ? "PRELIST" : "CAPI",
+      data1: nama,
+      data2: "JL. CONTOH",
+      data3: String(noKeluarga),
+      currentUserId: pclUid,
+      currentUserFullname: pclName,
+      currentUserUsername: `${pclUid}@bps.go.id`,
+      currentUserSurveyRoleName: "Pencacah",
+      assignmentResponsibility: [
+        { currentUserId: pmlUid, currentSurveyRoleName: "Pengawas" },
+        { currentUserId: pclUid, currentSurveyRoleName: "Pencacah" }
+      ],
+      sumError: status.includes("REJECT") ? 2 : 0,
+      sumRemark: status.includes("REJECT") ? 1 : 0,
+      sumClean: status.includes("COMPLETED") ? 1 : 0,
+      dateModified: "2026-12-10T10:00:00Z",
+      region: {
+        level1: {
+          code: prov,
+          fullCode: prov,
+          name: "PROVINSI CONTOH",
+          level2: {
+            code: kab.slice(2),
+            fullCode: kab,
+            name: "KAB. CONTOH",
+            level3: {
+              code: kec.slice(4),
+              fullCode: kec,
+              name: kec === "9901010" ? "KEC. SUKAMAJU" : "KEC. HARAPAN",
+              level4: {
+                code: desa.slice(7),
+                fullCode: desa,
+                name: kec === "9901010" ? "DESA MAKMUR" : "DESA SEJAHTERA",
+                level5: {
+                  code: kodeSls.slice(10, 14),
+                  fullCode: kodeSls.slice(0, 14),
+                  name: "RT",
+                  level6: {
+                    code: kodeSls.slice(14, 16),
+                    fullCode: kodeSls,
+                    name: kodeSls.endsWith("0101") ? "RT 001" : kodeSls.endsWith("0201") ? "RT 002" : "RT 003"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    };
+  }
+
+  const fasihRecordsAll = [
+    makeFasihRecord({ id: "a-1", kodeSls: "9901010001000101", noKeluarga: 1, nama: "BUDI", status: "OPEN", isTarget: true }),
+    makeFasihRecord({ id: "a-2", kodeSls: "9901010001000101", noKeluarga: 2, nama: "SITI (BARU)", status: "DRAFT", isTarget: false }),
+    makeFasihRecord({ id: "a-3", kodeSls: "9901010001000101", noKeluarga: 3, nama: "ANDI", status: "REJECTED BY Pengawas", isTarget: true }),
+    makeFasihRecord({ id: "a-4", kodeSls: "9901010001000201", noKeluarga: 1, nama: "RINA", status: "SUBMITTED BY Pencacah", isTarget: true, pclUid: "u-pcl-2", pclName: "PCL Dua" }),
+    makeFasihRecord({ id: "a-5", kodeSls: "9901020001000300", noKeluarga: 1, nama: "DEDI", status: "COMPLETED BY Pengawas", isTarget: true, pclUid: "u-pcl-3", pmlUid: "u-pml-2", pclName: "PCL Tiga" })
+  ];
+
+  const fasihFetch = async (urlStr, init) => {
+    const u = new URL(urlStr);
+    const body = init?.body ? JSON.parse(init.body) : {};
+    seenRequests.push({ path: u.pathname, body });
+    const okJson = (obj) => ({ ok: true, status: 200, json: async () => obj, text: async () => JSON.stringify(obj) });
+
+    if (u.pathname === "/app/api/survey/api/v1/surveys/surv-vpkrt") {
+      return okJson({
+        success: true,
+        data: {
+          id: "surv-vpkrt",
+          name: "VPKRT27-P",
+          regionGroupId: "grp-1",
+          surveyTemplates: [{ mode: "CAPI", templateId: "tpl-vpkrt" }]
+        }
+      });
+    }
+    if (u.pathname === "/app/api/assignment-sync/api/mobile/template/custom-data/tpl-vpkrt") {
+      return okJson({
+        success: true,
+        data: {
+          data1: { dataKey: "nama_principal", columnName: "Nama Keluarga" },
+          data2: { dataKey: "alamat", columnName: "Alamat" },
+          data3: { dataKey: "no_keluarga", columnName: "No Keluarga" }
+        }
+      });
+    }
+    if (u.pathname === "/app/api/survey/api/v1/users/myinfo") {
+      return okJson({
+        success: true,
+        data: { regionId: ["9901"], surveyRole: { smallestAreaOrder: 2 } }
+      });
+    }
+    if (u.pathname === "/app/api/analytic/api/v2/assignment/datatable-all-user-survey-periode-aggregation") {
+      return okJson({
+        searchAggregation: [
+          { keyAggregation: "OPEN", docCount: 1 },
+          { keyAggregation: "DRAFT", docCount: 1 },
+          { keyAggregation: "REJECTED BY Pengawas", docCount: 1 },
+          { keyAggregation: "SUBMITTED BY Pencacah", docCount: 1 },
+          { keyAggregation: "COMPLETED BY Pengawas", docCount: 1 }
+        ]
+      });
+    }
+    if (u.pathname === "/app/api/region/api/v1/region/custom-by-smallest-code-and-level") {
+      return okJson({
+        success: true,
+        data: {
+          level1: {
+            id: "r1",
+            fullCode: "99",
+            code: "99",
+            name: "PROVINSI CONTOH",
+            level2: { id: "r2", fullCode: "9901", code: "01", name: "KAB. CONTOH" }
+          }
+        }
+      });
+    }
+    if (u.pathname === "/app/api/region/api/v1/region/level3") {
+      return okJson({
+        data: [
+          { id: "k0", code: "000", fullCode: "9901000", name: "DUMMY" },
+          { id: "k1", code: "010", fullCode: "9901010", name: "KEC. SUKAMAJU" },
+          { id: "k2", code: "020", fullCode: "9901020", name: "KEC. HARAPAN" }
+        ]
+      });
+    }
+    if (u.pathname === "/app/api/analytic/api/v2/assignment/datatable-all-user-survey-periode") {
+      const extra = body.assignmentExtraParam || {};
+      assert.equal(extra.filterTargetType, "ALL");
+      if (!extra.region3Id) {
+        return okJson({ searchData: [], totalHit: 1200 });
+      }
+      if (extra.region3Id === "k1") {
+        const subset = fasihRecordsAll.filter((r) => r.id !== "a-5");
+        const start = body.start || 0;
+        const len = body.length || 100;
+        return okJson({ searchData: subset.slice(start, start + len), totalHit: subset.length });
+      }
+      if (extra.region3Id === "k2") {
+        return okJson({ searchData: [fasihRecordsAll[4]], totalHit: 1 });
+      }
+    }
+    if (u.pathname === "/app/api/assignment-general/api/assignment-responsibility/get-structure-approval") {
+      const aid = u.searchParams.get("assignmentId");
+      const pmlName = aid === "a-5" ? "PML Beta" : "PML Alpha";
+      return okJson({
+        success: true,
+        data: [{ currentSurveyRoleName: "Pengawas", fullname: pmlName, email: `${pmlName.toLowerCase()}@bps.go.id` }]
+      });
+    }
+    throw new Error(`Unmocked FASIH request: ${u.pathname}`);
+  };
+
+  const fasihApi = new FasihApiClient({ fetchImpl: fasihFetch });
+  const runner = new QueueRunner({ concurrency: 2, delayMs: 0, maxRetries: 1 });
+  const fasihData = await crawlFasihTargets({
+    api: fasihApi,
+    runner,
+    targets: [
+      {
+        survey: { id: "surv-vpkrt", name: "VPKRT27-P" },
+        period: { id: "per-1", name: "Triwulan I", templateId: "tpl-vpkrt" }
+      }
+    ],
+    filterValues: { kode_kab: ["9901"] },
+    filterTargetType: "ALL",
+    pageSize: 2,
+    resolveOfficers: true
+  });
+
+  assert.equal(fasihData.records.length, 5);
+  assert.equal(fasihData.byLevel.kabupaten.get("9901").fasih_total, 5);
+  assert.equal(fasihData.byLevel.kabupaten.get("9901").fasih_open, 1);
+  assert.equal(fasihData.byLevel.kabupaten.get("9901").fasih_draft, 1);
+  assert.equal(fasihData.byLevel.kabupaten.get("9901").fasih_submit, 1);
+  assert.equal(fasihData.byLevel.kabupaten.get("9901").fasih_reject, 1);
+  assert.equal(fasihData.byLevel.kabupaten.get("9901").fasih_completed, 1);
+  assert.equal(fasihData.byLevel.kabupaten.get("9901").fasih_tambahan, 1);
+  assert.equal(fasihData.records.find((r) => r.id === "a-2").isTarget, false);
+  assert.equal(fasihData.records.find((r) => r.id === "a-1").pml, "PML Alpha");
+  assert.equal(fasihData.records.find((r) => r.id === "a-5").pml, "PML Beta");
+  assert.equal(classifyFasihStatus("REJECTED BY Pengawas"), "reject");
+
+  // Verify filterFasihRecords handles reject & tambahan filtering
+  assert.equal(filterFasihRecords(fasihData.records, { statusFilter: "reject" }).length, 1);
+  assert.equal(filterFasihRecords(fasihData.records, { targetFilter: "tambahan" }).length, 1);
+
+  // Combine with DIP crawl + Excel export + ZIP by Kec
+  const dipApi = new DipApiClient({ fetchImpl: createDummyFetch() });
+  const discoverer = new SchemaDiscoverer(dipApi, "skprt2027");
+  const bundle = await discoverer.getLayoutBundle("spkrt27-pemutakhiran");
+  const upd2 = bundle.tables.find((t) => t.tableKey === "t_upd2");
+  const filterValues = resolveInitialFilterValues(bundle.filterDefs);
+  const drillRes = await crawlDrilldownTable({
+    api: dipApi,
+    runner,
+    table: upd2,
+    filterDefs: bundle.filterDefs,
+    filterValues,
+    selectedLevels: ["kabupaten", "kecamatan", "desa", "sls"],
+    skipEmpty: true
+  });
+
+  const combinedPkg = await packageExportResults([{ type: "drilldown", ...drillRes }], {
+    outputMode: "single_xlsx",
+    fasihData
+  });
+  const wb = new ExcelJS.Workbook();
+  await wb.xlsx.load(combinedPkg.bytes);
+  const sheetNames = wb.worksheets.map((s) => s.name);
+  assert.ok(sheetNames.includes("SLS"));
+  assert.ok(sheetNames.includes("Daftar FASIH"));
+  assert.ok(sheetNames.includes("Progres PCL"));
+  assert.ok(sheetNames.includes("Progres PML"));
+  assert.ok(sheetNames.includes("Info Filter"));
+  assert.ok(sheetNames.every((n) => !n.includes("_")));
+
+  const slsWs = wb.getWorksheet("SLS");
+  const slsHeaders = [];
+  slsWs.getRow(2).eachCell((cell, colNum) => {
+    slsHeaders[colNum] = cell.value;
+  });
+  assert.ok(slsHeaders.includes("Total FASIH"));
+  assert.ok(slsHeaders.includes("Reject"));
+  assert.ok(slsHeaders.includes("Selesai/Disetujui"));
+
+  const daftarWs = wb.getWorksheet("Daftar FASIH");
+  const daftarHeaders = [];
+  daftarWs.getRow(1).eachCell((cell, colNum) => {
+    daftarHeaders[colNum] = cell.value;
+  });
+  assert.ok(daftarHeaders.includes("Kode Identitas"));
+  assert.ok(daftarHeaders.includes("Nama Keluarga"));
+  assert.ok(daftarHeaders.includes("Cakupan"));
+  assert.ok(daftarHeaders.includes("Jumlah Error"));
+  assert.equal(daftarWs.rowCount, 6); // 1 header + 5 rows
+
+  // Verify ZIP by Kec splits Daftar FASIH cleanly & standalone FASIH export works
+  const zipKec = await packageExportResults([], {
+    outputMode: "zip_by_kec",
+    fasihData
+  });
+  const z = await JSZip.loadAsync(zipKec.bytes);
+  assert.deepEqual(Object.keys(z.files).sort(), ["9901010 - KEC. SUKAMAJU.xlsx", "9901020 - KEC. HARAPAN.xlsx"]);
 });

@@ -360,6 +360,12 @@ export function filterExplorerRows(
       const belumCol = table.columns.find((c) => /belum|tidak_eligible|error|anomali/i.test(c.key));
       if (belumCol) return Number(row[belumCol.key] || 0) > 0;
     }
+    if (statusMode === "fasih_has_reject") {
+      return Number(row.fasih_reject || 0) > 0;
+    }
+    if (statusMode === "fasih_has_pending") {
+      return Number(row.fasih_open || 0) + Number(row.fasih_draft || 0) > 0;
+    }
     return true;
   });
 }

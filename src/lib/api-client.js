@@ -87,7 +87,11 @@ export class QueueRunner {
           this.onLog?.("error", `Gagal (${label}) setelah ${this.maxRetries}x retry: ${err.message}`);
           throw err;
         }
-        const backoffMs = Math.min(4000, 400 * Math.pow(2, attempt - 1));
+        const retryAfterMs = Number(err?.retryAfterMs);
+        const backoffMs =
+          err?.status === 429
+            ? Math.min(30000, !Number.isNaN(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : 5000 * attempt)
+            : Math.min(4000, 400 * Math.pow(2, attempt - 1));
         this.onLog?.("warn", `Retry ${attempt}/${this.maxRetries} untuk ${label} (${err.message})`);
         await this.sleep(backoffMs);
       }
